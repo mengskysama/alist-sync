@@ -1,0 +1,30 @@
+version: 1
+alist:
+  url: http://127.0.0.1:5244
+  token_env: ALIST_TOKEN
+  username_env: ALIST_USERNAME
+  password_env: ALIST_PASSWORD
+  concurrency: 1
+  request_timeout: 30s
+state:
+  database: ./data/alist-sync.db
+jobs:
+- id: nas-photos
+  name: NAS photos
+  source:
+    mount: /source
+    path: /Photos/Family album
+    list_interval: 0s
+    list_page_size: 1000
+  destination:
+    mount: /backup
+    path: /photos
+    list_interval: 5s
+    list_page_size: 1000
+  compare: size_mtime
+  interval: 6h
+  delete_policy:
+    mode: keep
+  poll_interval: 1s
+  exclude:
+  - '**/.*'
