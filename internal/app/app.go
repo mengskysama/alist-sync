@@ -51,7 +51,6 @@ func run(ctx context.Context, cfg *config.Config, j config.Job, c *alist.Client,
 		return nil, err
 	}
 	finish := func(cause error) (*model.Run, error) {
-		cause = errors.Join(cause, s.ClearRunScans(r.ID))
 		ended := time.Now().UTC()
 		r.EndedAt = &ended
 		if cause != nil {
@@ -63,13 +62,15 @@ func run(ctx context.Context, cfg *config.Config, j config.Job, c *alist.Client,
 		saveErr := s.SaveRun(*r)
 		return r, errors.Join(cause, saveErr)
 	}
-	if !preview {
-		if err = markInterruptedSubmissions(s, *js); err != nil {
-			return finish(err)
-		}
+
+	entries, err := s.Entries(j.ID, js.Mapping)
+	if err != nil {
+		return finish(err)
 	}
+
 	slog.Info("scan phase started; no remote writes until full plan is ready", "job", j.ID, "run", r.ID)
-	if err = scan.Source(ctx, c, s, j, js, r); err != nil {
+	srcMap, err := scan.Source(ctx, c, j, js, r)
+	if err != nil {
 		return finish(err)
 	}
 	if !preview {
@@ -77,64 +78,43 @@ func run(ctx context.Context, cfg *config.Config, j config.Job, c *alist.Client,
 			return finish(err)
 		}
 	}
-	if err = scan.Target(ctx, c, s, j, *js, r); err != nil {
+	dstMap, err := scan.Target(ctx, c, j, srcMap, entries)
+	if err != nil {
 		return finish(err)
 	}
+	inv := scan.Inventory{Source: srcMap, Target: dstMap}
+
 	scanned := time.Now().UTC()
 	r.ScanCompletedAt = &scanned
 	r.State = model.RunPlanning
 	if err = s.SaveRun(*r); err != nil {
 		return finish(err)
 	}
-	if err = plan.Build(s, j, *js, r, preview); err != nil {
+
+	p, err := plan.Build(s, j, *js, inv, entries, r, preview)
+	if err != nil {
 		return finish(err)
 	}
 	slog.Info("full plan ready", "job", j.ID, "run", r.ID, "files", r.Stats.Files, "copies", r.Stats.CopyPlanned, "mkdirs", r.Stats.MkdirPlanned, "skipped", r.Stats.Skipped, "deletes", r.Stats.DeletePlanned, "preview", preview)
 	if preview {
-		if r.Stats.Conflicts > 0 || r.Stats.Uncertain > 0 {
-			return finish(&model.AttentionError{Err: fmt.Errorf("plan has %d conflicts and %d uncertain operations", r.Stats.Conflicts, r.Stats.Uncertain)})
+		if r.Stats.Conflicts > 0 {
+			return finish(&model.AttentionError{Err: fmt.Errorf("plan has %d conflicts", r.Stats.Conflicts)})
 		}
 		return finish(nil)
 	}
+
 	executor := execute.Executor{Client: c, Store: s}
-	if err = executor.SweepTasks(ctx, j.ID, js.Mapping); err != nil {
-		return finish(err)
+	err = executor.Run(ctx, j, *js, inv, p, r)
+	if err == nil && r.Stats.Conflicts > 0 {
+		err = fmt.Errorf("run has %d conflicts", r.Stats.Conflicts)
 	}
-	err = executor.Run(ctx, j, *js, r)
-	if sweepErr := executor.SweepTasks(ctx, j.ID, js.Mapping); sweepErr != nil {
-		err = errors.Join(err, sweepErr)
-	}
-	if pending, countErr := s.PendingTaskCount(j.ID, c.Instance()); countErr != nil {
-		err = errors.Join(err, countErr)
-	} else {
-		r.Stats.TaskCleanupPending = pending
-		if pending > 0 {
-			err = errors.Join(err, fmt.Errorf("%d terminal AList task records await cleanup", pending))
-		}
-	}
-	if err == nil && (r.Stats.Conflicts > 0 || r.Stats.Uncertain > 0) {
-		err = fmt.Errorf("run has %d conflicts and %d uncertain operations", r.Stats.Conflicts, r.Stats.Uncertain)
-	}
-	if (r.Stats.Uncertain > 0 || r.Stats.Conflicts > 0) && err != nil {
+	if r.Stats.Conflicts > 0 && err != nil {
 		err = &model.AttentionError{Err: err}
 	}
 	if err == nil {
 		r.State = model.RunFinished
 	}
 	return finish(err)
-}
-
-// markInterruptedSubmissions flags copy submissions that were interrupted before a task ID was recorded.
-func markInterruptedSubmissions(s *state.Store, job model.JobState) error {
-	return s.ForEachActiveAction(job.ID, job.Mapping, func(a model.Action) error {
-		if a.Kind != model.ActionCopy || a.Phase != model.PhaseSubmitting || a.TaskID != "" {
-			return nil
-		}
-		a.Phase = model.PhaseUncertain
-		a.ResumePhase = model.PhaseSubmitting
-		a.Error = "copy submission was interrupted without a confirmed task ID"
-		return s.SaveAction(&a)
-	})
 }
 
 func Check(ctx context.Context, cfg *config.Config, j config.Job, c *alist.Client) error {
@@ -169,21 +149,19 @@ func Disable(s *state.Store, cfg *config.Config) error {
 			if err != nil {
 				return err
 			}
-			if err := tx.ForEachActiveAction(j.ID, js.Mapping, func(a model.Action) error {
-				if a.IsPendingDeletion() {
-					a.Phase = model.PhaseCanceled
-					return tx.SaveAction(&a)
-				}
-				return nil
-			}); err != nil {
+			entries, err := tx.Entries(j.ID, js.Mapping)
+			if err != nil {
 				return err
 			}
-			return tx.ForEachEntry(j.ID, js.Mapping, func(e model.Entry) error {
+			for _, e := range entries {
 				if !e.ClearMissing() {
-					return nil
+					continue
 				}
-				return tx.SaveEntry(e)
-			})
+				if err := tx.SaveEntry(e); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 		if err != nil {
 			return err

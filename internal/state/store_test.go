@@ -5,31 +5,33 @@ import (
 	"fmt"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"alist-sync/internal/config"
 	"alist-sync/internal/model"
 )
 
-func TestOpenInitializesSchemaAndPreservesCanonicalTaskOwnership(t *testing.T) {
+func TestOpenInitializesSchemaAndPreservesMappingAcrossURLNormalization(t *testing.T) {
 	filename := filepath.Join(t.TempDir(), "state.db")
 	s, err := Open(filename)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = s.Close() }()
+
 	withSlash := "http://localhost:5244/alist/"
 	j := config.Job{ID: "photos", Source: config.Endpoint{Mount: "/nas"}, Destination: config.Endpoint{Mount: "/115"}, Enabled: true}
 	job, err := s.ResolveJob(j, withSlash, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	task := model.TaskRecord{Instance: withSlash, ID: "saved-task", ActionID: "owned-action", JobID: j.ID, State: model.TaskSucceeded, CleanupPending: true}
-	if err := s.SaveTask(task); err != nil {
-		t.Fatal(err)
-	}
 	if err := s.SaveEntry(model.Entry{JobID: j.ID, Mapping: job.Mapping, Rel: "a.jpg"}); err != nil {
 		t.Fatal(err)
 	}
+	if err := s.SaveInflightCopy(model.InflightCopy{JobID: j.ID, Mapping: job.Mapping, Rel: "b.jpg", TaskID: "tid-1", CreatedAt: time.Now().UTC()}); err != nil {
+		t.Fatal(err)
+	}
+
 	var version int
 	if err := s.DB.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != schemaVersion {
 		t.Fatalf("unexpected initialized schema version %d: %v", version, err)
@@ -37,6 +39,7 @@ func TestOpenInitializesSchemaAndPreservesCanonicalTaskOwnership(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
+
 	reopened, err := Open(filename)
 	if err != nil {
 		t.Fatal(err)
@@ -52,11 +55,11 @@ func TestOpenInitializesSchemaAndPreservesCanonicalTaskOwnership(t *testing.T) {
 		t.Fatalf("adding slash changed mapping: %+v, %v", reused, err)
 	}
 	if entry, err := s.Entry(j.ID, js.Mapping, "a.jpg"); err != nil || entry == nil {
-		t.Fatalf("baseline not retained: %+v, %v", entry, err)
+		t.Fatalf("entry not retained: %+v, %v", entry, err)
 	}
-	record, err := s.Task(canonical, task.ID)
-	if err != nil || record == nil || record.ActionID != task.ActionID || record.Instance != canonical || !record.CleanupPending {
-		t.Fatalf("canonical task was not retained: %+v, %v", record, err)
+	inflight, err := s.InflightCopies(j.ID, js.Mapping)
+	if err != nil || inflight["b.jpg"].TaskID != "tid-1" {
+		t.Fatalf("inflight copy not retained: %+v, %v", inflight, err)
 	}
 }
 
@@ -87,39 +90,6 @@ func TestOpenRejectsDatabasesWithUnsupportedSchema(t *testing.T) {
 	}
 }
 
-func TestPendingTaskPaginationWhenCallbacksClearFlags(t *testing.T) {
-	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer s.Close()
-	const total = 550
-	const instance = "http://localhost:5244"
-	if err := s.Transaction(func(tx *Store) error {
-		for i := range total {
-			record := model.TaskRecord{Instance: instance, ID: fmt.Sprintf("id-%04d", i), JobID: "test", State: 2, CleanupPending: true}
-			if err := tx.SaveTask(record); err != nil {
-				return err
-			}
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	visited := 0
-	if err := s.ForEachPendingTask("test", instance, func(record model.TaskRecord) error {
-		visited++
-		record.CleanupPending = false
-		return s.SaveTask(record)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	pending, err := s.PendingTaskCount("test", instance)
-	if err != nil || pending != 0 || visited != total {
-		t.Fatalf("pagination skipped records: visited=%d, pending=%d, error=%v", visited, pending, err)
-	}
-}
-
 func TestNestedTransactionRejected(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {
@@ -146,8 +116,8 @@ func TestEmptyStatusQueriesReturnNonNilSlices(t *testing.T) {
 	if err != nil || runs == nil || len(runs) != 0 {
 		t.Fatalf("expected non-nil empty runs slice, got %#v, %v", runs, err)
 	}
-	pending, err := s.Pending("")
-	if err != nil || pending == nil || len(pending) != 0 {
-		t.Fatalf("expected non-nil empty pending slice, got %#v, %v", pending, err)
+	inflight, err := s.ListInflightCopies("")
+	if err != nil || inflight == nil || len(inflight) != 0 {
+		t.Fatalf("expected non-nil empty inflight slice, got %#v, %v", inflight, err)
 	}
 }

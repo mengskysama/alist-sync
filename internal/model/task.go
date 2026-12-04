@@ -28,13 +28,3 @@ func (s TaskState) InProgress() bool {
 		return false
 	}
 }
-
-type TaskRecord struct {
-	Instance       string
-	ID             string
-	ActionID       string
-	JobID          string
-	State          TaskState
-	CleanupPending bool
-	Error          string
-}

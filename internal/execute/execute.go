@@ -7,10 +7,13 @@ import (
 	"log/slog"
 	"path"
 	"sync"
+	"time"
 
 	"alist-sync/internal/alist"
 	"alist-sync/internal/config"
 	"alist-sync/internal/model"
+	"alist-sync/internal/plan"
+	"alist-sync/internal/scan"
 	"alist-sync/internal/state"
 )
 
@@ -19,152 +22,262 @@ type Executor struct {
 	Store  *state.Store
 }
 
-func (e *Executor) Run(ctx context.Context, j config.Job, js model.JobState, r *model.Run) error {
-	if r.State != model.RunReady {
-		return fmt.Errorf("execution requires a complete ready plan")
-	}
+func (e *Executor) Run(ctx context.Context, j config.Job, js model.JobState, inv scan.Inventory, p *plan.Plan, r *model.Run) error {
 	r.State = model.RunExecuting
 	if err := e.Store.SaveRun(*r); err != nil {
-		return err
-	}
-	totalFiles, err := e.Store.CopyActionCount(j.ID, js.Mapping, r.ID)
-	if err != nil {
 		return err
 	}
 
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	progress := &runProgress{store: e.Store, jobID: j.ID, run: r, totalFiles: totalFiles}
-	runAction := func(a model.Action) {
-		copyStarted := false
-		if a.Kind == model.ActionCopy {
-			progress.startCopy()
-			copyStarted = true
-		}
-		err := e.Action(ctx, j, js, &a)
-		if alist.IsUnauthorized(err) {
-			cancel(err)
-		}
-		progress.record(ctx, a, err, copyStarted)
-	}
 
-	// The path order processes ancestor directories before the file workers start.
-	if err := e.Store.ForEachRunAction(j.ID, js.Mapping, r.ID, func(a model.Action) error {
+	progress := &runProgress{store: e.Store, jobID: j.ID, run: r, totalFiles: len(p.Copies)}
+
+	// Create empty directories serially in path order before file workers start.
+	for _, rel := range p.Mkdirs {
 		if err := context.Cause(ctx); err != nil {
 			return err
 		}
-		if a.Kind == model.ActionMkdir {
-			runAction(a)
+		err := e.Client.Mkdir(ctx, path.Join(j.Destination.Root(), rel))
+		if alist.IsUnauthorized(err) {
+			cancel(err)
 		}
-		return context.Cause(ctx)
-	}); err != nil {
+		progress.recordMkdir(rel, err)
+	}
+	if err := context.Cause(ctx); err != nil {
 		return err
 	}
-	return e.runFiles(ctx, js.Mapping, progress, runAction)
+
+	return e.runFileOps(ctx, cancel, j, js, inv, p, progress)
 }
 
-func (e *Executor) runFiles(ctx context.Context, mapping int, progress *runProgress, runAction func(model.Action)) error {
+type fileWork struct {
+	copyOp   *plan.CopyOp
+	deleteOp *plan.DeleteOp
+}
+
+func (e *Executor) runFileOps(ctx context.Context, cancel context.CancelCauseFunc, j config.Job, js model.JobState, inv scan.Inventory, p *plan.Plan, progress *runProgress) error {
 	progress.log("started")
 	stopProgress := make(chan struct{})
 	progressDone := make(chan struct{})
 	go progress.logPeriodically(stopProgress, progressDone)
 
-	queue := make(chan model.Action)
+	queue := make(chan fileWork)
 	var workers sync.WaitGroup
-	for i := 0; i < e.Client.Concurrency(); i++ {
+	for range e.Client.Concurrency() {
 		workers.Go(func() {
-			for a := range queue {
+			for work := range queue {
 				if ctx.Err() != nil {
 					return
 				}
-				runAction(a)
+				if work.copyOp != nil {
+					progress.startCopy()
+					err := e.runCopy(ctx, j, js, *work.copyOp)
+					if alist.IsUnauthorized(err) {
+						cancel(err)
+					}
+					progress.recordCopy(ctx, work.copyOp.Rel, err)
+				} else if work.deleteOp != nil {
+					deleted, conflict, err := e.runDelete(ctx, j, js, inv, *work.deleteOp)
+					if alist.IsUnauthorized(err) {
+						cancel(err)
+					}
+					progress.recordDelete(work.deleteOp.Rel, deleted, conflict, err)
+				}
 			}
 		})
 	}
-	err := e.Store.ForEachRunAction(progress.jobID, mapping, progress.run.ID, func(a model.Action) error {
-		if err := context.Cause(ctx); err != nil {
-			return err
-		}
-		if a.Kind == model.ActionMkdir || a.Phase == model.PhaseDeleteWait {
-			return nil
-		}
+
+	enqueue := func(w fileWork) bool {
 		select {
-		case queue <- a:
-			return nil
+		case queue <- w:
+			return true
 		case <-ctx.Done():
-			return context.Cause(ctx)
+			return false
 		}
-	})
+	}
+	for i := range p.Copies {
+		if !enqueue(fileWork{copyOp: &p.Copies[i]}) {
+			break
+		}
+	}
+	for i := range p.Deletes {
+		if !enqueue(fileWork{deleteOp: &p.Deletes[i]}) {
+			break
+		}
+	}
+
 	close(queue)
 	workers.Wait()
 	close(stopProgress)
 	<-progressDone
 	progress.log("finished")
 
-	if err != nil {
-		return err
-	}
 	if err := context.Cause(ctx); err != nil {
 		return err
 	}
 	return progress.firstErr
 }
 
-func (e *Executor) Action(ctx context.Context, j config.Job, js model.JobState, a *model.Action) error {
-	slog.Info("executing", "job", j.ID, "path", a.Rel, "kind", a.Kind, "phase", a.Phase)
-	switch a.Kind {
-	case model.ActionDelete:
-		return e.delete(ctx, j, js, a)
-	case model.ActionMkdir:
-		if a.Phase == model.PhaseUncertain {
-			return fmt.Errorf("directory creation requires reconciliation: %s", a.Error)
+func (e *Executor) runCopy(ctx context.Context, j config.Job, js model.JobState, op plan.CopyOp) error {
+	slog.Info("executing", "job", j.ID, "path", op.Rel, "kind", "copy", "reason", op.Reason)
+
+	// If resuming a previous AList task, poll it first before attempting any new copy.
+	if op.Inflight != nil {
+		succeeded, err := e.pollTask(ctx, j, js, op.Rel, op.Source, op.Inflight.TaskID)
+		if succeeded || err != nil {
+			return err
 		}
-		if err := e.Client.Mkdir(ctx, path.Join(j.Destination.Root(), a.Rel)); err != nil {
-			return e.remoteError(a, err)
+	}
+
+	final := path.Join(j.Destination.Root(), op.Rel)
+	for attempt := 1; attempt <= j.MaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return e.setPhase(a, model.PhaseSucceeded)
-	case model.ActionCopy:
-		return e.copy(ctx, j, js, a)
-	default:
-		return fmt.Errorf("unknown action kind %q", a.Kind)
-	}
-}
-
-func (e *Executor) fail(a *model.Action, phase model.ActionPhase, err error) error {
-	a.Phase, a.Error = phase, err.Error()
-	if saveErr := e.Store.SaveAction(a); saveErr != nil {
-		return errors.Join(err, saveErr)
-	}
-	return err
-}
-
-func (e *Executor) remoteError(a *model.Action, err error) error {
-	// Check UncertainError before context errors: a cancellation or timeout after
-	// HTTP dispatch wraps the error as uncertain, whereas pre-dispatch cancellation
-	// or 401 leaves the remote untouched so we can safely roll the phase back.
-	var uncertain *alist.UncertainError
-	if errors.As(err, &uncertain) {
-		a.ResumePhase = a.Phase
-		return e.fail(a, model.PhaseUncertain, err)
-	}
-	if alist.IsUnauthorized(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		switch a.Phase {
-		case model.PhaseSubmitting:
-			a.Attempts--
-			a.Phase = model.PhasePlanned
-		case model.PhaseDeleting:
-			a.Phase = model.PhaseDeleteReady
+		taskID, err := e.Client.Copy(ctx, scan.SourcePath(j, js, op.Rel), path.Dir(final))
+		if err != nil {
+			return err
 		}
-		return e.fail(a, a.Phase, err)
+		ic := model.InflightCopy{
+			JobID:     j.ID,
+			Mapping:   js.Mapping,
+			Rel:       op.Rel,
+			TaskID:    taskID,
+			Source:    op.Source,
+			CreatedAt: time.Now().UTC(),
+		}
+		if err := e.Store.SaveInflightCopy(ic); err != nil {
+			return err
+		}
+
+		succeeded, err := e.pollTask(ctx, j, js, op.Rel, op.Source, taskID)
+		if succeeded || err != nil {
+			return err
+		}
+		if attempt == j.MaxAttempts {
+			return fmt.Errorf("AList copy failed after %d attempts", j.MaxAttempts)
+		}
+		delay := alist.Backoff(max(time.Second, j.PollInterval.Value()), time.Minute, attempt)
+		slog.Warn("copy failed, retrying", "job", j.ID, "path", op.Rel, "attempt", attempt, "sleep_for", delay)
+		if err := alist.Wait(ctx, delay); err != nil {
+			return err
+		}
 	}
-	return e.fail(a, model.PhaseFailed, err)
+	return nil
 }
 
-func (e *Executor) setPhase(a *model.Action, phase model.ActionPhase) error {
-	a.Phase, a.Error = phase, ""
-	return e.Store.SaveAction(a)
+// pollTask waits for a submitted AList task to finish.
+// Returns (true, nil) on success, (false, nil) when AList explicitly failed/canceled (caller may retry),
+// or (false, err) on query/context errors.
+func (e *Executor) pollTask(ctx context.Context, j config.Job, js model.JobState, rel string, source model.Object, taskID string) (bool, error) {
+	for {
+		task, err := e.Client.Task(ctx, taskID)
+		if err != nil {
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			if alist.IsNotFound(err) {
+				// AList lost the task record (e.g., after restart); drop inflight so next round re-copies.
+				if delErr := e.Store.DeleteInflightCopy(j.ID, js.Mapping, rel); delErr != nil {
+					return false, errors.Join(err, delErr)
+				}
+			}
+			return false, err
+		}
+
+		switch {
+		case task.State.InProgress():
+			if err := alist.Wait(ctx, j.PollInterval.Value()); err != nil {
+				return false, err
+			}
+		case task.State == model.TaskSucceeded:
+			if err := e.commitCopy(j, js, rel, source); err != nil {
+				return false, err
+			}
+			e.cleanupRemoteTask(ctx, taskID)
+			return true, nil
+		case task.State.Terminal():
+			if err := e.Store.DeleteInflightCopy(j.ID, js.Mapping, rel); err != nil {
+				return false, err
+			}
+			e.cleanupRemoteTask(ctx, taskID)
+			slog.Warn("AList copy task did not succeed", "job", j.ID, "path", rel, "task", taskID, "state", task.State, "error", task.Error)
+			return false, nil
+		default:
+			return false, fmt.Errorf("unknown AList task state %d", task.State)
+		}
+	}
 }
 
-func (e *Executor) conflict(a *model.Action, message string) error {
-	return e.fail(a, model.PhaseConflict, errors.New(message))
+func (e *Executor) commitCopy(j config.Job, js model.JobState, rel string, source model.Object) error {
+	return e.Store.Transaction(func(tx *state.Store) error {
+		entry := model.Entry{
+			JobID:         j.ID,
+			Mapping:       js.Mapping,
+			Rel:           rel,
+			Source:        source,
+			PolicyVersion: js.PolicyVersion,
+			SucceededAt:   time.Now().UTC(),
+		}
+		if err := tx.SaveEntry(entry); err != nil {
+			return err
+		}
+		return tx.DeleteInflightCopy(j.ID, js.Mapping, rel)
+	})
+}
+
+func (e *Executor) cleanupRemoteTask(ctx context.Context, taskID string) {
+	if err := e.Client.DeleteTask(ctx, taskID); err != nil {
+		slog.Warn("failed to delete finished AList task record", "task", taskID, "error", err)
+	}
+}
+
+func (e *Executor) runDelete(ctx context.Context, j config.Job, js model.JobState, inv scan.Inventory, op plan.DeleteOp) (deleted, conflict bool, err error) {
+	slog.Info("executing", "job", j.ID, "path", op.Rel, "kind", "delete")
+
+	var src *model.Object
+	if js.SourceIsFile {
+		src, err = e.Client.Reader(j.Source).FindInParent(ctx, j.Source.Root())
+	} else {
+		src, err = scan.Refresh(ctx, e.Client, j.Source, inv.Source, op.Rel)
+	}
+	if err != nil {
+		return false, false, err
+	}
+	entry := op.Entry
+	if src != nil {
+		// Source reappeared before deletion; clear the missing timer.
+		entry.ClearMissing()
+		return false, false, e.Store.SaveEntry(entry)
+	}
+
+	dst, err := scan.Refresh(ctx, e.Client, j.Destination, inv.Target, op.Rel)
+	if err != nil {
+		return false, false, err
+	}
+	if dst == nil {
+		entry.MarkTargetDeleted()
+		return true, false, e.Store.SaveEntry(entry)
+	}
+	if dst.IsDir {
+		return false, true, fmt.Errorf("destination is a directory")
+	}
+
+	final := path.Join(j.Destination.Root(), op.Rel)
+	if err := e.Client.Remove(ctx, final); err != nil {
+		return false, false, err
+	}
+	after, err := e.Client.Reader(j.Destination).InDirectory(ctx, path.Dir(final), path.Base(final))
+	if err != nil {
+		return false, false, fmt.Errorf("verify deletion: %w", err)
+	}
+	if after != nil {
+		if after.IsDir {
+			return false, true, fmt.Errorf("destination is a directory")
+		}
+		return false, false, fmt.Errorf("destination still visible after deletion")
+	}
+	entry.MarkTargetDeleted()
+	return true, false, e.Store.SaveEntry(entry)
 }

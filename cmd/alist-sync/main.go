@@ -153,12 +153,6 @@ func openLockedStore(dbPath string) (*state.Store, func(), error) {
 		_ = lock.Unlock()
 		return nil, nil, err
 	}
-	// The process owns the database lock here, so inventories left by an interrupted run are stale.
-	if err = s.ClearScans(); err != nil {
-		_ = s.Close()
-		_ = lock.Unlock()
-		return nil, nil, fmt.Errorf("clear stale scan inventories: %w", err)
-	}
 	cleanup := func() {
 		_ = s.Close()
 		_ = lock.Unlock()
@@ -190,11 +184,11 @@ func runStatus(cfg *config.Config, jobID string, output *json.Encoder) error {
 	if err != nil {
 		return err
 	}
-	pending, err := s.Pending(jobID)
+	inflight, err := s.ListInflightCopies(jobID)
 	if err != nil {
 		return err
 	}
-	return output.Encode(map[string]any{"runs": runs, "pending_actions": pending, "pending_limit": 200})
+	return output.Encode(map[string]any{"runs": runs, "inflight_copies": inflight, "inflight_limit": 200})
 }
 
 func runScheduled(ctx context.Context, jobID string, cfg *config.Config, output *json.Encoder) error {

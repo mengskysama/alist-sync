@@ -12,12 +12,6 @@ import (
 	"alist-sync/internal/model"
 )
 
-const (
-	mkdirEndpoint  = "/api/fs/mkdir"
-	copyEndpoint   = "/api/fs/copy"
-	removeEndpoint = "/api/fs/remove"
-)
-
 type Task struct {
 	ID       string          `json:"id"`
 	State    model.TaskState `json:"state"`
@@ -26,7 +20,7 @@ type Task struct {
 }
 
 func (c *Client) Mkdir(ctx context.Context, p string) error {
-	return c.call(ctx, http.MethodPost, mkdirEndpoint, map[string]string{"path": p}, nil, true)
+	return c.call(ctx, http.MethodPost, "/api/fs/mkdir", map[string]string{"path": p}, nil)
 }
 
 func (c *Client) Copy(ctx context.Context, source, destinationDir string) (string, error) {
@@ -39,25 +33,25 @@ func (c *Client) Copy(ctx context.Context, source, destinationDir string) (strin
 		"names":     []string{path.Base(source)},
 		"overwrite": true,
 	}
-	if err := c.call(ctx, http.MethodPost, copyEndpoint, body, &response, true); err != nil {
+	if err := c.call(ctx, http.MethodPost, "/api/fs/copy", body, &response); err != nil {
 		return "", err
 	}
 	if len(response.Tasks) != 1 || response.Tasks[0].ID == "" {
-		return "", &UncertainError{fmt.Errorf("copy response must contain exactly one task ID")}
+		return "", fmt.Errorf("copy response must contain exactly one task ID")
 	}
 	return response.Tasks[0].ID, nil
 }
 
 func (c *Client) Remove(ctx context.Context, p string) error {
 	body := map[string]any{"dir": path.Dir(p), "names": []string{path.Base(p)}}
-	return c.call(ctx, http.MethodPost, removeEndpoint, body, nil, true)
+	return c.call(ctx, http.MethodPost, "/api/fs/remove", body, nil)
 }
 
 func (c *Client) Task(ctx context.Context, id string) (Task, error) {
 	endpoint := "/api/task/copy/info?tid=" + url.QueryEscape(id)
 	for attempt := 0; ; attempt++ {
 		var task Task
-		err := c.call(ctx, http.MethodPost, endpoint, nil, &task, false)
+		err := c.call(ctx, http.MethodPost, endpoint, nil, &task)
 		if attempt == readAttempts-1 || !retryRead(err) || ctx.Err() != nil {
 			return task, err
 		}
@@ -70,7 +64,7 @@ func (c *Client) Task(ctx context.Context, id string) (Task, error) {
 }
 
 func (c *Client) DeleteTask(ctx context.Context, id string) error {
-	err := c.call(ctx, http.MethodPost, "/api/task/copy/delete?tid="+url.QueryEscape(id), nil, nil, true)
+	err := c.call(ctx, http.MethodPost, "/api/task/copy/delete?tid="+url.QueryEscape(id), nil, nil)
 	if IsNotFound(err) {
 		return nil
 	}

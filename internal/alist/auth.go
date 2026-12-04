@@ -14,7 +14,7 @@ func (c *Client) Authenticate(ctx context.Context) error {
 		c.token = token
 		c.session++
 		c.authMu.Unlock()
-		return c.request(ctx, http.MethodGet, "/api/me", nil, nil, false, token)
+		return c.request(ctx, http.MethodGet, "/api/me", nil, nil, token)
 	}
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
@@ -31,7 +31,7 @@ func (c *Client) login(ctx context.Context) error {
 		Token string `json:"token"`
 	}
 	credentials := map[string]string{"username": username, "password": password}
-	if err := c.request(ctx, http.MethodPost, "/api/auth/login", credentials, &response, false, ""); err != nil {
+	if err := c.request(ctx, http.MethodPost, "/api/auth/login", credentials, &response, ""); err != nil {
 		return err
 	}
 	if response.Token == "" {
@@ -42,12 +42,12 @@ func (c *Client) login(ctx context.Context) error {
 	return nil
 }
 
-func (c *Client) call(ctx context.Context, method, endpoint string, body, out any, write bool) error {
+func (c *Client) call(ctx context.Context, method, endpoint string, body, out any) error {
 	c.authMu.RLock()
 	token, session := c.token, c.session
 	c.authMu.RUnlock()
 
-	err := c.request(ctx, method, endpoint, body, out, write, token)
+	err := c.request(ctx, method, endpoint, body, out, token)
 	if !IsUnauthorized(err) || !c.canRefreshLogin() {
 		return err
 	}
@@ -56,7 +56,7 @@ func (c *Client) call(ctx context.Context, method, endpoint string, body, out an
 	if loginErr != nil {
 		return errors.Join(err, fmt.Errorf("refresh AList login: %w", loginErr))
 	}
-	return c.request(ctx, method, endpoint, body, out, write, token)
+	return c.request(ctx, method, endpoint, body, out, token)
 }
 
 func (c *Client) canRefreshLogin() bool {

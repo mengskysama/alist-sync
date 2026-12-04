@@ -38,6 +38,7 @@ type rawJob struct {
 	Source       rawEndpoint     `yaml:"source"`
 	Destination  rawEndpoint     `yaml:"destination"`
 	Compare      string          `yaml:"compare"`
+	MinAge       *Duration       `yaml:"min_age"`
 	Interval     *Duration       `yaml:"interval"`
 	DeletePolicy rawDeletePolicy `yaml:"delete_policy"`
 	Include      []string        `yaml:"include"`
@@ -89,6 +90,9 @@ func (r rawJob) toJob() (Job, error) {
 	}
 	if r.Compare != "" {
 		j.Compare = r.Compare
+	}
+	if r.MinAge != nil {
+		j.MinAge = *r.MinAge
 	}
 	if r.Interval != nil {
 		j.Interval = *r.Interval

@@ -38,7 +38,7 @@ export ALIST_TOKEN='your-alist-token'
 
 ## 运行与查看状态
 
-确认试运行结果无误后，用 `run_once` 执行一次同步（会覆盖目标目录里的同名文件）；用 `status` 查看最近 20 次运行记录和最多 200 条未完成或异常的操作：
+确认试运行结果无误后，用 `run_once` 执行一次同步（会覆盖目标目录里的同名文件）；用 `status` 查看最近 20 次运行记录和最多 200 条正在 AList 后台执行的复制任务：
 
 ```bash
 ./alist-sync run_once --config config.local.yaml --job nas-photos
@@ -59,6 +59,7 @@ export ALIST_TOKEN='your-alist-token'
 | --- | --- | --- |
 | `interval` | `6h` | `run` 模式下，同一任务两轮同步之间的等待时间 |
 | `compare` | `size_mtime` | 判断文件是否变化的依据：`size_mtime` 对比大小和修改时间，`mtime` 只看修改时间 |
+| `min_age` | `0s` | 只同步修改时间早于指定时长的稳定文件，避免同步仍在下载或写入中的文件，支持 `30m`、`1h`、`1d` 等格式；`0s` 表示不限制 |
 | `include` | 空 | 仅同步匹配的源目录相对路径，支持 `**` |
 | `exclude` | 空 | 排除匹配的源目录相对路径，支持 `**`，优先级高于 `include`（如 `**/.*` 忽略隐藏文件和目录） |
 | `delete_policy.mode` | `keep` | 源文件被删后的处理方式：`keep` 保留目标文件；`immediate` 再次确认后同步删除；`delayed` 延迟 `delay_days` 天后再次确认并删除（只删由本工具备份过去的文件） |
@@ -70,13 +71,13 @@ export ALIST_TOKEN='your-alist-token'
 | `poll_interval` | `1s` | 查询 AList 任务进度的轮询间隔 |
 | `max_attempts` | `3` | 复制失败后的最大重试次数 |
 
-不要随意删除 `state.database` 指向的 SQLite 文件（默认 `./data/alist-sync.db`，相对路径以配置文件所在目录为准）。里面记录了已备份的文件和 AList 任务 ID，程序重启后会靠它继续跟踪未完成的任务；如果某次提交因网络异常没拿到任务 ID、结果无法确认，会在 `status` 中标为 `uncertain` 供核对。
+不要随意删除 `state.database` 指向的 SQLite 文件（默认 `./data/alist-sync.db`，相对路径以配置文件所在目录为准）。里面记录了已备份的文件和正在执行的 AList 任务 ID，程序中断重启后会靠它继续跟踪未完成的复制任务；如果某次复制或删除失败，下一轮运行时会自动重试。
 
 ## 输出与日志
 
 运行日志输出到 stdout，加上 `--debug` 可查看更详细的调试日志。
 
-命令执行结果的 JSON 输出到 stderr（`dry_run`、`run_once` 和 `run` 每跑完一轮输出一行 JSON Lines，方便脚本解析）。`dry_run` 和 `run_once` 的退出码：`0` 表示成功，`1` 表示失败，`2` 表示存在冲突或待核对的文件。
+命令执行结果的 JSON 输出到 stderr（`dry_run`、`run_once` 和 `run` 每跑完一轮输出一行 JSON Lines，方便脚本解析）。`dry_run` 和 `run_once` 的退出码：`0` 表示成功，`1` 表示失败，`2` 表示存在文件/目录冲突。
 
 ## 开发
 

@@ -34,6 +34,9 @@ jobs:
 		{"job sequence instead of mapping", "alist: {url: http://localhost}\njobs: [[id]]\n", true, 0},
 		{"delay requires days", base + "    delete_policy: {mode: delayed}\n", true, 0},
 		{"delay_days rejected in keep mode", base + "    delete_policy: {mode: keep, delay_days: 7}\n", true, 0},
+		{"negative min_age", base + "    min_age: -1h\n", true, 0},
+		{"negative day min_age", base + "    min_age: -1d\n", true, 0},
+		{"invalid day duration", base + "    min_age: 1d2d\n", true, 0},
 		{"source destination overlap", strings.Replace(base, "mount: /backup, path: /photos", "mount: /source, path: /Photos", 1), true, 0},
 		{"cross-job destination overlap", base + "  - id: videos\n    source: {mount: /source, path: /Videos}\n    destination: {mount: /backup, path: /photos/sub}\n", true, 0},
 		{"duplicate job id", base + "  - id: photos\n    source: {mount: /source, path: /Other}\n    destination: {mount: /backup, path: /other}\n", true, 0},
@@ -74,6 +77,9 @@ jobs:
 			if c.Jobs[0].PollInterval.Value() != time.Second {
 				t.Fatal("poll_interval default must be 1s")
 			}
+			if c.Jobs[0].MinAge.Value() != 0 {
+				t.Fatalf("min_age default must be 0, got %s", c.Jobs[0].MinAge.Value())
+			}
 			wantDB := filepath.Join(dir, "data", "alist-sync.db")
 			if c.State.Database != wantDB {
 				t.Fatalf("database=%q, want %q", c.State.Database, wantDB)
@@ -96,6 +102,29 @@ func TestHiddenFilesAndDirectoriesExcluded(t *testing.T) {
 	for name, want := range map[string]bool{".DS_Store": false, "._photo.jpg": false, ".cache": false, ".cache/a.txt": false, "photos/.git/config": false, "photos/nested/.secret": false, "photos/a.jpg": true, "photos/v1.2/video.mp4": true, "regular.txt": true} {
 		if got := j.Selected(name); got != want {
 			t.Errorf("%s selected=%t, want %t", name, got, want)
+		}
+	}
+}
+
+func TestParseDurationWithDays(t *testing.T) {
+	for input, want := range map[string]time.Duration{
+		"0s":    0,
+		"0h":    0,
+		"0d":    0,
+		"30m":   30 * time.Minute,
+		"1h":    time.Hour,
+		"1d":    24 * time.Hour,
+		"2d12h": 60 * time.Hour,
+		"-1d":   -24 * time.Hour,
+	} {
+		got, err := parseDuration(input)
+		if err != nil || got != want {
+			t.Errorf("parseDuration(%q) = %v, %v; want %v", input, got, err, want)
+		}
+	}
+	for _, bad := range []string{"d", "1.5d", "1d-2h", "1d2d", "abc"} {
+		if _, err := parseDuration(bad); err == nil {
+			t.Errorf("parseDuration(%q) succeeded, want error", bad)
 		}
 	}
 }

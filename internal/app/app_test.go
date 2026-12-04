@@ -457,21 +457,21 @@ func TestFailedTaskRecordsCleanedForEveryAttempt(t *testing.T) {
 	}
 }
 
-func TestCleanupFailureRetriesWithoutRecopying(t *testing.T) {
+func TestCleanupFailureDoesNotPreventCommitOrSkipNextRound(t *testing.T) {
 	f, cfg, s := setup(t)
 	f.add("/src/a.jpg", false, 123)
-	f.taskDeleteFailures = 3
+	f.taskDeleteFailures = 1
 	r, err := runFixture(t, cfg, s, false)
-	if err == nil || r.Stats.Copied != 1 || r.Stats.TaskCleanupPending != 1 {
-		t.Fatalf("cleanup failure not persisted: %+v %v", r, err)
+	if err != nil || r.Stats.Copied != 1 {
+		t.Fatalf("best-effort task cleanup broke copy commit: %+v %v", r, err)
 	}
 	r, err = runFixture(t, cfg, s, false)
-	if err != nil || r.Stats.Skipped != 1 || r.Stats.Copied != 0 || r.Stats.TaskCleanupPending != 0 || len(f.tasks) != 0 {
-		t.Fatalf("cleanup retry recopied or leaked task: %+v %v", r, err)
+	if err != nil || r.Stats.Skipped != 1 || r.Stats.Copied != 0 {
+		t.Fatalf("next run recopied file after cleanup failure: %+v %v", r, err)
 	}
 }
 
-func TestDirectCopyDefersTargetBindingWithoutPostLists(t *testing.T) {
+func TestDirectCopyHasNoPostListsAndSkipsNextRound(t *testing.T) {
 	f, cfg, s := setup(t)
 	f.add("/src/a.jpg", false, 123)
 	f.add("/src/deep", true, 0)
@@ -490,27 +490,13 @@ func TestDirectCopyDefersTargetBindingWithoutPostLists(t *testing.T) {
 			t.Fatalf("copy destination is not under destination root: %s", dir)
 		}
 	}
-	entry, err := s.Entry("test", 1, "a.jpg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if entry == nil || !entry.TargetPending || entry.Target.ID != "" {
-		t.Fatal("copy did not defer target identity observation")
-	}
 	r, err = runFixture(t, cfg, s, false)
 	if err != nil || r.Stats.Skipped != 2 || r.Stats.Copied != 0 {
-		t.Fatalf("next scan misidentified own overwrite: %+v %v", r, err)
-	}
-	entry, err = s.Entry("test", 1, "a.jpg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if entry.TargetPending || entry.Target.ID != f.nodes["/dst/a.jpg"].ID {
-		t.Fatal("next complete scan did not bind target identity")
+		t.Fatalf("next scan did not skip unchanged files: %+v %v", r, err)
 	}
 }
 
-func TestRecoverCleanedTaskWithoutRecopy(t *testing.T) {
+func TestResumeInflightCopyWithoutRecopyingOrTouchingForeignTask(t *testing.T) {
 	f, cfg, s := setup(t)
 	f.add("/src/a.jpg", false, 123)
 	f.add("/dst/a.jpg", false, 123)
@@ -519,43 +505,28 @@ func TestRecoverCleanedTaskWithoutRecopy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := model.Action{ID: model.ID(), JobID: j.ID, Mapping: js.Mapping, RunID: "interrupted", Kind: model.ActionCopy, Rel: "a.jpg", Source: f.nodes["/src/a.jpg"], TaskID: "already-cleaned", Phase: model.PhaseCopying, CreatedAt: time.Now().UTC()}
-	if err = s.SaveAction(&a); err != nil {
-		t.Fatal(err)
-	}
-	if err = s.SaveTask(model.TaskRecord{Instance: cfg.Alist.URL, ID: a.TaskID, ActionID: a.ID, JobID: j.ID, State: model.TaskSucceeded}); err != nil {
+	f.tasks["owned-task"] = alist.Task{ID: "owned-task", State: model.TaskRunning}
+	f.tasks["foreign"] = alist.Task{ID: "foreign", State: model.TaskSucceeded}
+	if err := s.SaveInflightCopy(model.InflightCopy{
+		JobID: j.ID, Mapping: js.Mapping, Rel: "a.jpg",
+		TaskID: "owned-task", Source: f.nodes["/src/a.jpg"], CreatedAt: time.Now().UTC(),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := runFixture(t, cfg, s, false)
 	if err != nil || r.Stats.Copied != 1 || f.copies != 0 {
-		t.Fatalf("cleaned task did not recover: %+v %v", r, err)
+		t.Fatalf("inflight copy did not resume cleanly: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+	if _, ok := f.tasks["foreign"]; !ok || f.taskDeletes != 1 {
+		t.Fatalf("foreign task was touched: deletes=%d, tasks=%+v", f.taskDeletes, f.tasks)
+	}
+	inflight, err := s.InflightCopies(j.ID, js.Mapping)
+	if err != nil || len(inflight) != 0 {
+		t.Fatalf("completed inflight copy was not removed: %+v, %v", inflight, err)
 	}
 }
 
-func TestUnknownDirectSubmissionDoesNotAdoptForeignTask(t *testing.T) {
-	f, cfg, s := setup(t)
-	f.add("/src/a.jpg", false, 123)
-	j := cfg.Jobs[0]
-	js, err := s.ResolveJob(j, cfg.Alist.URL, true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	a := model.Action{ID: model.ID(), JobID: j.ID, Mapping: js.Mapping, RunID: "old", Kind: "copy", Rel: "a.jpg", Source: f.nodes["/src/a.jpg"], Phase: "submitting", CreatedAt: time.Now().UTC()}
-	if err = s.SaveAction(&a); err != nil {
-		t.Fatal(err)
-	}
-	f.tasks["foreign"] = alist.Task{ID: "foreign", State: 2}
-	r, err := runFixture(t, cfg, s, false)
-	if err == nil || r.Stats.Uncertain == 0 || f.copies != 0 || f.taskDeletes != 0 {
-		t.Fatalf("unsafe submission recovery: %+v %v", r, err)
-	}
-	persisted, err := s.Active(j.ID, js.Mapping, a.Rel)
-	if err != nil || persisted == nil || persisted.Phase != "uncertain" || persisted.TaskID != "" {
-		t.Fatalf("interrupted submission was not preserved as uncertain: %+v, %v", persisted, err)
-	}
-}
-
-func TestExcludeHiddenFilesPrunesDirectoriesAndCancelsOldQueue(t *testing.T) {
+func TestExcludeHiddenFilesPrunesDirectoriesAndClearsStaleInflight(t *testing.T) {
 	f, cfg, s := setup(t)
 	f.add("/src/visible.txt", false, 1)
 	f.add("/src/.DS_Store", false, 2)
@@ -568,12 +539,14 @@ func TestExcludeHiddenFilesPrunesDirectoriesAndCancelsOldQueue(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := model.Action{ID: model.ID(), JobID: j.ID, Mapping: js.Mapping, RunID: "previous", Kind: "copy", Rel: ".cache/secret.txt", Phase: "planned", CreatedAt: time.Now().UTC()}
-	if err = s.SaveAction(&old); err != nil {
+	if err := s.SaveInflightCopy(model.InflightCopy{
+		JobID: j.ID, Mapping: js.Mapping, Rel: ".cache/secret.txt",
+		TaskID: "stale-task", CreatedAt: time.Now().UTC(),
+	}); err != nil {
 		t.Fatal(err)
 	}
 	r, err := runFixture(t, cfg, s, false)
-	if err != nil || r.Stats.Files != 1 || r.Stats.Copied != 1 || r.Stats.Uncertain != 0 {
+	if err != nil || r.Stats.Files != 1 || r.Stats.Copied != 1 {
 		t.Fatalf("hidden exclusion failed: %+v %v", r, err)
 	}
 	if f.copies != 1 {
@@ -582,9 +555,9 @@ func TestExcludeHiddenFilesPrunesDirectoriesAndCancelsOldQueue(t *testing.T) {
 	if _, ok := f.nodes["/dst/.DS_Store"]; ok {
 		t.Fatal("hidden root file copied")
 	}
-	a, err := s.Active(j.ID, js.Mapping, old.Rel)
-	if err != nil || a != nil {
-		t.Fatal("old excluded queue entry remained active")
+	inflight, err := s.InflightCopies(j.ID, js.Mapping)
+	if err != nil || len(inflight) != 0 {
+		t.Fatalf("stale excluded inflight copy remained: %+v, %v", inflight, err)
 	}
 }
 
@@ -648,57 +621,59 @@ func TestCopyProgressLogsCountOnlyPendingFiles(t *testing.T) {
 	}
 }
 
-func TestConflictsAndTargetPendingMismatch(t *testing.T) {
-	t.Run("externally modified destination reports conflict without overwrite", func(t *testing.T) {
+func TestTypeConflictAndTargetSizeMismatch(t *testing.T) {
+	t.Run("file and directory type mismatch reports conflict on copy", func(t *testing.T) {
 		f, cfg, s := setup(t)
 		f.add("/src/a.jpg", false, 123)
-		// First run copies a.jpg; second run binds target identity.
-		if _, err := runFixture(t, cfg, s, false); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := runFixture(t, cfg, s, false); err != nil {
-			t.Fatal(err)
-		}
-		// Externally replace destination file with different content/ID.
-		f.add("/dst/a.jpg", false, 999)
+		f.add("/dst/a.jpg", true, 0)
 		r, err := runFixture(t, cfg, s, false)
-		if err == nil || r.Stats.Conflicts != 1 || f.copies != 1 {
-			t.Fatalf("external destination modification was not flagged as conflict: %+v, %v, copies=%d", r.Stats, err, f.copies)
+		if err == nil || r.Stats.Conflicts != 1 || f.copies != 0 {
+			t.Fatalf("type mismatch was not flagged as conflict: %+v, %v, copies=%d", r.Stats, err, f.copies)
 		}
 	})
 
-	t.Run("previously deleted destination reappearing reports conflict", func(t *testing.T) {
+	t.Run("directory at destination blocks deletion with conflict", func(t *testing.T) {
 		f, cfg, s := setup(t)
 		f.add("/src/a.jpg", false, 123)
-		original := f.nodes["/src/a.jpg"]
 		cfg.Jobs[0].DeletePolicy.Mode = config.DeleteImmediate
 		if _, err := runFixture(t, cfg, s, false); err != nil {
 			t.Fatal(err)
 		}
 		delete(f.nodes, "/src/a.jpg")
-		if _, err := runFixture(t, cfg, s, false); err != nil {
-			t.Fatal(err)
-		}
-		// Both source and an external destination file reappear.
-		f.nodes["/src/a.jpg"] = original
-		f.add("/dst/a.jpg", false, 999)
+		f.add("/dst/a.jpg", true, 0)
 		r, err := runFixture(t, cfg, s, false)
-		if err == nil || r.Stats.Conflicts != 1 || f.copies != 1 {
-			t.Fatalf("unexpected file at deleted destination was not flagged as conflict: %+v, %v", r.Stats, err)
+		if err == nil || r.Stats.Conflicts != 1 || f.removes != 0 {
+			t.Fatalf("directory at destination was not flagged as conflict: %+v, %v, removes=%d", r.Stats, err, f.removes)
 		}
 	})
 
-	t.Run("target pending with mismatched size triggers recopy", func(t *testing.T) {
+	t.Run("target size mismatch triggers recopy in size_mtime mode", func(t *testing.T) {
 		f, cfg, s := setup(t)
 		f.add("/src/a.jpg", false, 123)
 		if _, err := runFixture(t, cfg, s, false); err != nil {
 			t.Fatal(err)
 		}
-		// Before target identity is bound, destination has wrong size.
 		f.add("/dst/a.jpg", false, 50)
 		r, err := runFixture(t, cfg, s, false)
 		if err != nil || r.Stats.Copied != 1 || f.nodes["/dst/a.jpg"].Size != 123 {
-			t.Fatalf("target pending size mismatch did not trigger recopy: %+v, %v", r.Stats, err)
+			t.Fatalf("target size mismatch did not trigger recopy: %+v, %v", r.Stats, err)
+		}
+	})
+
+	t.Run("destination without object ID syncs and skips cleanly", func(t *testing.T) {
+		f, cfg, s := setup(t)
+		f.add("/src/a.jpg", false, 123)
+		f.nodes["/dst/a.jpg"] = model.Object{Name: "a.jpg", Size: 9, Modified: time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)}
+		r, err := runFixture(t, cfg, s, false)
+		if err != nil || r.Stats.Copied != 1 {
+			t.Fatalf("destination without ID failed initial overwrite: %+v, %v", r.Stats, err)
+		}
+		dst := f.nodes["/dst/a.jpg"]
+		dst.ID = ""
+		f.nodes["/dst/a.jpg"] = dst
+		r, err = runFixture(t, cfg, s, false)
+		if err != nil || r.Stats.Skipped != 1 || r.Stats.Copied != 0 {
+			t.Fatalf("destination without ID did not skip on next run: %+v, %v", r.Stats, err)
 		}
 	})
 }
@@ -721,5 +696,59 @@ func TestCheckVerifiesSourceAndDestination(t *testing.T) {
 	delete(f.nodes, "/src")
 	if err := Check(context.Background(), cfg, cfg.Jobs[0], client); err == nil {
 		t.Fatal("expected error when source root is missing")
+	}
+}
+
+func TestMinAgeSkipsRecentFilesUntilSettled(t *testing.T) {
+	f, cfg, s := setup(t)
+	cfg.Jobs[0].MinAge = config.Duration(time.Hour)
+	cfg.Jobs[0].DeletePolicy.Mode = config.DeleteImmediate
+
+	now := time.Now().UTC()
+	// Old file (2h ago): should sync immediately.
+	f.add("/src/old.jpg", false, 100)
+	oldObj := f.nodes["/src/old.jpg"]
+	oldObj.Modified = now.Add(-2 * time.Hour)
+	f.nodes["/src/old.jpg"] = oldObj
+
+	// Recent file (10m ago): should be skipped until older than 1h.
+	f.add("/src/recent.jpg", false, 200)
+	recentObj := f.nodes["/src/recent.jpg"]
+	recentObj.Modified = now.Add(-10 * time.Minute)
+	f.nodes["/src/recent.jpg"] = recentObj
+
+	r, err := runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Copied != 1 || r.Stats.Skipped != 1 {
+		t.Fatalf("round 1 min_age mismatch: %+v, %v", r.Stats, err)
+	}
+	if _, exists := f.nodes["/dst/recent.jpg"]; exists {
+		t.Fatal("recent file should not have been copied yet")
+	}
+
+	// Editing the already-backed-up file recently should neither overwrite nor delete it.
+	oldObj.Size = 150
+	oldObj.Modified = now.Add(-5 * time.Minute)
+	f.nodes["/src/old.jpg"] = oldObj
+	// Once recent.jpg ages past 1h, it should sync.
+	recentObj.Modified = now.Add(-2 * time.Hour)
+	f.nodes["/src/recent.jpg"] = recentObj
+
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Copied != 1 || r.Stats.Skipped != 1 || r.Stats.Deleted != 0 {
+		t.Fatalf("round 2 min_age mismatch: %+v, %v", r.Stats, err)
+	}
+	if f.nodes["/dst/old.jpg"].Size != 100 {
+		t.Fatalf("recently edited old.jpg was overwritten too early: size=%d", f.nodes["/dst/old.jpg"].Size)
+	}
+	if f.nodes["/dst/recent.jpg"].Size != 200 {
+		t.Fatalf("settled recent.jpg was not copied: %+v", f.nodes["/dst/recent.jpg"])
+	}
+
+	// Once old.jpg ages past 1h too, its updated version syncs cleanly.
+	oldObj.Modified = now.Add(-90 * time.Minute)
+	f.nodes["/src/old.jpg"] = oldObj
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Copied != 1 || r.Stats.Skipped != 1 || f.nodes["/dst/old.jpg"].Size != 150 {
+		t.Fatalf("round 3 settled update did not sync: %+v, %v", r.Stats, err)
 	}
 }

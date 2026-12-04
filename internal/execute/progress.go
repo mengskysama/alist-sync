@@ -31,49 +31,72 @@ func (p *runProgress) startCopy() {
 	p.logLocked("file_started")
 }
 
-func (p *runProgress) record(ctx context.Context, a model.Action, err error, copyStarted bool) {
+func (p *runProgress) recordMkdir(rel string, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	if copyStarted {
-		p.runningFiles--
-	}
-	stats := &p.run.Stats
-	if a.Kind == model.ActionCopy {
-		if err == nil && a.Phase == model.PhaseSucceeded {
-			p.completedFiles++
-			stats.Copied++
-		} else if err != nil && ctx.Err() == nil && !alist.IsUnauthorized(err) {
-			p.failedFiles++
+	if err != nil {
+		if p.firstErr == nil {
+			p.firstErr = err
 		}
+		p.run.Stats.Failed++
+		slog.Error("mkdir failed", "job", p.jobID, "path", rel, "error", err)
+	} else {
+		p.run.Stats.MkdirSucceeded++
+		slog.Info("mkdir succeeded", "job", p.jobID, "path", rel)
+	}
+	if saveErr := p.store.SaveRun(*p.run); saveErr != nil && p.firstErr == nil {
+		p.firstErr = saveErr
+	}
+}
+
+func (p *runProgress) recordCopy(ctx context.Context, rel string, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.runningFiles--
+	if err == nil {
+		p.completedFiles++
+		p.run.Stats.Copied++
+		slog.Info("copy finished", "job", p.jobID, "path", rel, "copied", p.run.Stats.Copied)
+	} else {
+		if p.firstErr == nil {
+			p.firstErr = err
+		}
+		if ctx.Err() == nil && !alist.IsUnauthorized(err) {
+			p.failedFiles++
+			p.run.Stats.Failed++
+		}
+		slog.Error("copy failed", "job", p.jobID, "path", rel, "error", err)
+	}
+	if saveErr := p.store.SaveRun(*p.run); saveErr != nil && p.firstErr == nil {
+		p.firstErr = saveErr
+	}
+	p.logLocked("file_finished")
+}
+
+func (p *runProgress) recordDelete(rel string, deleted, conflict bool, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	switch {
+	case conflict:
+		p.run.Stats.Conflicts++
+	case err != nil:
+		p.run.Stats.Failed++
+	case deleted:
+		p.run.Stats.Deleted++
 	}
 	if err != nil {
 		if p.firstErr == nil {
 			p.firstErr = err
 		}
-		slog.Error("operation stopped", "job", p.jobID, "path", a.Rel, "phase", a.Phase, "error", err)
+		slog.Error("delete failed", "job", p.jobID, "path", rel, "error", err)
+	} else if deleted {
+		slog.Info("delete finished", "job", p.jobID, "path", rel, "deleted", p.run.Stats.Deleted)
 	}
-	switch a.Phase {
-	case model.PhaseSucceeded:
-		if a.Kind == model.ActionMkdir {
-			stats.MkdirSucceeded++
-		}
-	case model.PhaseDeleted:
-		stats.Deleted++
-	case model.PhaseConflict:
-		stats.Conflicts++
-	case model.PhaseUncertain:
-		stats.Uncertain++
-	case model.PhaseFailed:
-		stats.Failed++
-	}
-
-	slog.Info("operation finished", "job", p.jobID, "path", a.Rel, "phase", a.Phase, "copied", stats.Copied, "deleted", stats.Deleted)
 	if saveErr := p.store.SaveRun(*p.run); saveErr != nil && p.firstErr == nil {
 		p.firstErr = saveErr
-	}
-	if a.Kind == model.ActionCopy {
-		p.logLocked("file_finished")
 	}
 }
 

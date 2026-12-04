@@ -133,7 +133,7 @@ func (r *Reader) listPage(ctx context.Context, dir string, page int, refresh boo
 		}
 	}()
 	body := map[string]any{"path": dir, "password": "", "page": page, "per_page": r.pageSize, "refresh": refresh}
-	err = r.client.call(ctx, http.MethodPost, "/api/fs/list", body, &result, false)
+	err = r.client.call(ctx, http.MethodPost, "/api/fs/list", body, &result)
 	return
 }
 

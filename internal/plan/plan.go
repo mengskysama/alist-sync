@@ -3,137 +3,195 @@ package plan
 import (
 	"fmt"
 	"log/slog"
+	"slices"
 	"time"
 
 	"alist-sync/internal/config"
 	"alist-sync/internal/model"
+	"alist-sync/internal/scan"
 	"alist-sync/internal/state"
 )
 
-type planner struct {
-	tx       *state.Store
-	job      config.Job
-	jobState model.JobState
-	run      *model.Run
-	scanTime time.Time
-	preview  bool
+type CopyOp struct {
+	Rel      string
+	Reason   string
+	Source   model.Object
+	Inflight *model.InflightCopy
 }
 
-func Build(s *state.Store, j config.Job, js model.JobState, r *model.Run, preview bool) error {
-	return s.Transaction(func(tx *state.Store) error {
-		p := planner{tx: tx, job: j, jobState: js, run: r, scanTime: *r.ScanCompletedAt, preview: preview}
-		if err := tx.ForEachScan(r.ID, model.SideSource, p.planSource); err != nil {
-			return err
-		}
-		if err := tx.ForEachEntry(j.ID, js.Mapping, p.planMissingSource); err != nil {
-			return err
-		}
-		if err := tx.ForEachActiveAction(j.ID, js.Mapping, p.reviewPendingAction); err != nil {
-			return err
-		}
-
-		completed := time.Now().UTC()
-		r.PlanCompletedAt = &completed
-		r.State = model.RunReady
-		if preview {
-			r.State = model.RunPreview
-		}
-		if err := tx.SaveRun(*r); err != nil {
-			return fmt.Errorf("commit full plan: %w", err)
-		}
-		return nil
-	})
+type DeleteOp struct {
+	Rel   string
+	Entry model.Entry
 }
 
-func (p *planner) newAction(rel string, kind model.ActionKind, reason string) *model.Action {
-	return &model.Action{
-		ID: model.ID(), JobID: p.job.ID, Mapping: p.jobState.Mapping, RunID: p.run.ID,
-		Kind: kind, Rel: rel, Reason: reason, Phase: model.PhasePlanned, PolicyVersion: p.jobState.PolicyVersion,
-		CreatedAt: time.Now().UTC(),
-	}
+type Plan struct {
+	Mkdirs  []string
+	Copies  []CopyOp
+	Deletes []DeleteOp
 }
 
-func (p *planner) saveAction(a *model.Action) error {
-	if p.preview {
-		return nil
-	}
-	return p.tx.SaveAction(a)
-}
-
-func (p *planner) saveEntry(entry model.Entry) error {
-	if p.preview {
-		return nil
-	}
-	return p.tx.SaveEntry(entry)
-}
-
-func (p *planner) cancel(a *model.Action) error {
-	if a == nil {
-		return nil
-	}
-	a.Phase = model.PhaseCanceled
-	return p.saveAction(a)
-}
-
-func (p *planner) clearMissing(entry *model.Entry) error {
-	if entry == nil || !entry.ClearMissing() {
-		return nil
-	}
-	return p.saveEntry(*entry)
-}
-
-func (p *planner) conflict(rel, reason string) {
-	p.run.Stats.Conflicts++
-	slog.Warn("conflict", "job", p.job.ID, "path", rel, "reason", reason)
-}
-
-func (p *planner) reviewPendingAction(a model.Action) error {
-	if a.RunID == p.run.ID {
-		return nil
-	}
-	if a.Kind == model.ActionMkdir {
-		src, err := p.tx.Scan(p.run.ID, model.SideSource, a.Rel)
-		if err != nil || (src != nil && src.Selected) {
-			return err
-		}
-		return p.cancel(&a)
-	}
-	if !p.job.Selected(a.Rel) {
-		return p.cancelExcludedAction(&a)
-	}
-	if a.Kind != model.ActionCopy {
-		return nil
-	}
-	src, err := p.tx.Scan(p.run.ID, model.SideSource, a.Rel)
-	if err != nil || (src != nil && src.Selected) {
-		return err
-	}
-	entry, err := p.tx.Entry(p.job.ID, p.jobState.Mapping, a.Rel)
+func Build(s *state.Store, j config.Job, js model.JobState, inv scan.Inventory, entries map[string]model.Entry, r *model.Run, preview bool) (*Plan, error) {
+	inflight, err := s.InflightCopies(j.ID, js.Mapping)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if entry == nil {
-		p.run.Stats.Uncertain++
-		slog.Warn("unfinished copy outside current inventory needs reconciliation", "job", p.job.ID, "path", a.Rel, "phase", a.Phase)
+
+	p := &Plan{}
+	scanTime := *r.ScanCompletedAt
+	var entryUpdates []model.Entry
+	var staleInflight []string
+	usedInflight := map[string]bool{}
+
+	// Pass 1: plan copies, resumes, and empty directories in path order.
+	sourcePaths := sortedKeys(inv.Source)
+	for _, rel := range sourcePaths {
+		item := inv.Source[rel]
+		if !item.Selected {
+			continue
+		}
+		base, hasBase := entries[rel]
+		if hasBase && base.ClearMissing() {
+			entries[rel] = base
+			entryUpdates = append(entryUpdates, base)
+		}
+
+		dst, hasDst := inv.Target[rel]
+		if hasDst && dst.Object.IsDir != item.Object.IsDir {
+			r.Stats.Conflicts++
+			slog.Warn("conflict", "job", j.ID, "path", rel, "reason", "file/directory type mismatch")
+			continue
+		}
+		if item.Object.IsDir {
+			if dst == (model.ScanEntry{}) && item.EmptyDir {
+				p.Mkdirs = append(p.Mkdirs, rel)
+				r.Stats.MkdirPlanned++
+			}
+			continue
+		}
+
+		if ic, ok := inflight[rel]; ok {
+			usedInflight[rel] = true
+			p.Copies = append(p.Copies, CopyOp{Rel: rel, Reason: "resume", Source: ic.Source, Inflight: &ic})
+			r.Stats.CopyPlanned++
+			continue
+		}
+		if j.MinAge > 0 && scanTime.Sub(item.Object.Modified) < j.MinAge.Value() {
+			r.Stats.Skipped++
+			slog.Debug("skipped recent file", "job", j.ID, "path", rel, "modified", item.Object.Modified, "min_age", j.MinAge.Value())
+			continue
+		}
+		if hasBase && !base.TargetDeleted && hasDst &&
+			sourceUnchanged(item.Object, base.Source, j.Compare) &&
+			(j.Compare == config.CompareMtime || dst.Object.Size == base.Source.Size) {
+			r.Stats.Skipped++
+			continue
+		}
+
+		reason := "new"
+		switch {
+		case hasBase && !hasDst:
+			reason = "missing_destination"
+		case hasBase:
+			reason = "changed"
+		case hasDst:
+			reason = "initial_rebackup"
+		}
+		p.Copies = append(p.Copies, CopyOp{Rel: rel, Reason: reason, Source: item.Object})
+		r.Stats.CopyPlanned++
+		slog.Info("planned copy", "job", j.ID, "path", rel, "reason", reason)
 	}
-	return nil
+
+	// Pass 2: plan deletions for previously backed-up entries missing from source.
+	for _, rel := range sortedKeys(entries) {
+		entry := entries[rel]
+		if src, ok := inv.Source[rel]; ok && src.Selected {
+			continue
+		}
+		if _, srcPresent := inv.Source[rel]; srcPresent || !j.Selected(rel) || entry.TargetDeleted || j.DeletePolicy.Mode == config.DeleteKeep {
+			if entry.ClearMissing() {
+				entryUpdates = append(entryUpdates, entry)
+			}
+			continue
+		}
+
+		if dst, hasDst := inv.Target[rel]; hasDst && dst.Object.IsDir {
+			r.Stats.Conflicts++
+			slog.Warn("conflict", "job", j.ID, "path", rel, "reason", "missing source has directory at destination")
+			continue
+		}
+
+		if entry.PolicyVersion != js.PolicyVersion {
+			entry.ClearMissing()
+		}
+		if entry.MissingSince == nil {
+			since := scanTime
+			entry.MissingSince = &since
+		}
+		entry.PolicyVersion = js.PolicyVersion
+		due := *entry.MissingSince
+		if j.DeletePolicy.Mode == config.DeleteDelayed {
+			due = due.Add(time.Duration(j.DeletePolicy.DelayDays) * 24 * time.Hour)
+		}
+		entry.DeleteDueAt = &due
+		entryUpdates = append(entryUpdates, entry)
+
+		if !due.After(scanTime) {
+			p.Deletes = append(p.Deletes, DeleteOp{Rel: rel, Entry: entry})
+			r.Stats.DeletePlanned++
+			slog.Info("planned deletion", "job", j.ID, "path", rel, "due", due)
+		} else {
+			r.Stats.DeleteWaiting++
+		}
+	}
+
+	// Drop inflight records whose source file is no longer selected or turned into a directory.
+	for rel := range inflight {
+		if !usedInflight[rel] {
+			staleInflight = append(staleInflight, rel)
+		}
+	}
+
+	completed := time.Now().UTC()
+	r.PlanCompletedAt = &completed
+	if preview {
+		r.State = model.RunPreview
+		if err := s.SaveRun(*r); err != nil {
+			return nil, fmt.Errorf("save preview run: %w", err)
+		}
+		return p, nil
+	}
+
+	err = s.Transaction(func(tx *state.Store) error {
+		for _, e := range entryUpdates {
+			if err := tx.SaveEntry(e); err != nil {
+				return err
+			}
+		}
+		for _, rel := range staleInflight {
+			if err := tx.DeleteInflightCopy(j.ID, js.Mapping, rel); err != nil {
+				return err
+			}
+		}
+		return tx.SaveRun(*r)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("commit plan: %w", err)
+	}
+	return p, nil
 }
 
-func (p *planner) cancelExcludedAction(a *model.Action) error {
-	if a.TaskID == "" {
-		if a.Phase != model.PhasePlanned && a.Phase != model.PhaseRetryWait {
-			return nil
-		}
-	} else {
-		// Submitted tasks retain their provenance until a terminal outcome is known.
-		record, err := p.tx.Task(p.jobState.Instance, a.TaskID)
-		if err != nil {
-			return err
-		}
-		if record == nil || !record.State.Terminal() {
-			return nil
-		}
+func sourceUnchanged(current, saved model.Object, mode string) bool {
+	if current.Modified.IsZero() || saved.Modified.IsZero() {
+		return false
 	}
-	a.Error = "excluded by current selection"
-	return p.cancel(a)
+	return current.Modified.Equal(saved.Modified) && (mode == config.CompareMtime || current.Size == saved.Size)
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }

@@ -62,30 +62,6 @@ func TestTaskQueryRetriesTransientErrors(t *testing.T) {
 	}
 }
 
-func TestWriteSeparatesKnownRejectionFromUnknownResult(t *testing.T) {
-	for _, tt := range []struct {
-		message   string
-		uncertain bool
-	}{
-		{"file exists", false},
-		{"connection to driver lost", true},
-	} {
-		t.Run(tt.message, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": tt.message})
-			}))
-			defer server.Close()
-			client := New(config.Alist{URL: server.URL})
-			err := client.Mkdir(context.Background(), "/dir")
-			var api *APIError
-			var unknown *UncertainError
-			if !errors.As(err, &api) || api.Message != tt.message || errors.As(err, &unknown) != tt.uncertain {
-				t.Fatalf("unexpected write error: %v", err)
-			}
-		})
-	}
-}
-
 func TestConcurrentUnauthorizedRequestsShareLoginRefresh(t *testing.T) {
 	const workers = 3
 	var logins, expired, accepted atomic.Int32

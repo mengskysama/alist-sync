@@ -2,7 +2,9 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -13,11 +15,53 @@ type Duration time.Duration
 
 func (d *Duration) UnmarshalYAML(n *yaml.Node) error {
 	if n.Tag != "!!str" {
-		return fmt.Errorf("duration must be a string such as 1s or 6h")
+		return fmt.Errorf("duration must be a string such as 1s, 6h, or 1d")
 	}
-	v, err := time.ParseDuration(n.Value)
+	v, err := parseDuration(n.Value)
 	*d = Duration(v)
 	return err
+}
+
+// parseDuration extends time.ParseDuration with a leading day unit such as "1d" or "2d12h".
+func parseDuration(s string) (time.Duration, error) {
+	if !strings.Contains(s, "d") {
+		return time.ParseDuration(s)
+	}
+	neg := false
+	rest := s
+	if strings.HasPrefix(rest, "-") {
+		neg = true
+		rest = rest[1:]
+	} else if strings.HasPrefix(rest, "+") {
+		rest = rest[1:]
+	}
+	daysPart, rem, ok := strings.Cut(rest, "d")
+	if !ok || daysPart == "" || strings.Contains(rem, "d") {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	days, err := strconv.ParseInt(daysPart, 10, 64)
+	if err != nil || days < 0 {
+		return 0, fmt.Errorf("invalid duration %q", s)
+	}
+	const day = 24 * time.Hour
+	if days > math.MaxInt64/int64(day) {
+		return 0, fmt.Errorf("duration %q overflows", s)
+	}
+	total := time.Duration(days) * day
+	if rem != "" {
+		extra, err := time.ParseDuration(rem)
+		if err != nil || extra < 0 {
+			return 0, fmt.Errorf("invalid duration %q", s)
+		}
+		if int64(extra) > math.MaxInt64-int64(total) {
+			return 0, fmt.Errorf("duration %q overflows", s)
+		}
+		total += extra
+	}
+	if neg {
+		total = -total
+	}
+	return total, nil
 }
 func (d Duration) MarshalJSON() ([]byte, error) {
 	return fmt.Appendf(nil, "%q", time.Duration(d).String()), nil
@@ -72,6 +116,7 @@ type Job struct {
 	Source       Endpoint     `yaml:"source"`
 	Destination  Endpoint     `yaml:"destination"`
 	Compare      string       `yaml:"compare"`
+	MinAge       Duration     `yaml:"min_age"`
 	Interval     Duration     `yaml:"interval"`
 	DeletePolicy DeletePolicy `yaml:"delete_policy"`
 	Include      []string     `yaml:"include"`

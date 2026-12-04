@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -30,7 +29,7 @@ func TestSingleFileDeletionRequiresParentAtScanAndPreflight(t *testing.T) {
 			f, cfg, s := setup(t)
 			j := &cfg.Jobs[0]
 			j.Source.Path = "/nested/a.jpg"
-			j.DeletePolicy.Mode = "immediate"
+			j.DeletePolicy.Mode = config.DeleteImmediate
 			f.add("/src/nested", true, 0)
 			f.add("/src/nested/a.jpg", false, 123)
 			if _, err := runFixture(t, cfg, s, false); err != nil {
@@ -68,7 +67,7 @@ func TestSingleFileDeletionRequiresParentAtScanAndPreflight(t *testing.T) {
 	}
 }
 
-func TestEmptyDirectoriesAreCreatedBeforeCopyAndReconciled(t *testing.T) {
+func TestEmptyDirectoriesAreCreatedBeforeCopyAndRecovered(t *testing.T) {
 	f, cfg, s := setup(t)
 	f.add("/src/deep", true, 0)
 	f.add("/src/deep/a.jpg", false, 123)
@@ -87,7 +86,7 @@ func TestEmptyDirectoriesAreCreatedBeforeCopyAndReconciled(t *testing.T) {
 			mu.Unlock()
 			if first && r.URL.Path == "/api/fs/mkdir" {
 				f.handle(httptest.NewRecorder(), r)
-				json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "mkdir outcome unavailable"})
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "mkdir outcome unavailable"})
 				return
 			}
 		}
@@ -95,14 +94,12 @@ func TestEmptyDirectoriesAreCreatedBeforeCopyAndReconciled(t *testing.T) {
 	})
 
 	r, err := runFixture(t, cfg, s, false)
-	stats := r.Stats
-	if err == nil || stats.MkdirPlanned != 2 || stats.MkdirSucceeded != 1 || stats.CopyPlanned != 1 || stats.Copied != 1 || stats.Uncertain != 1 {
-		t.Fatalf("unexpected first run: %+v, %v", stats, err)
+	if err == nil || r.Stats.MkdirPlanned != 2 || r.Stats.MkdirSucceeded != 1 || r.Stats.CopyPlanned != 1 || r.Stats.Copied != 1 || r.Stats.Failed != 1 {
+		t.Fatalf("unexpected first run: %+v, %v", r.Stats, err)
 	}
 	r, err = runFixture(t, cfg, s, false)
-	stats = r.Stats
-	if err != nil || stats.MkdirPlanned != 0 || stats.MkdirSucceeded != 1 || stats.CopyPlanned != 0 || stats.Uncertain != 0 {
-		t.Fatalf("visible directory failed to reconcile: %+v, %v", stats, err)
+	if err != nil || r.Stats.MkdirPlanned != 0 || r.Stats.CopyPlanned != 0 || r.Stats.Failed != 0 {
+		t.Fatalf("next run did not observe created directory: %+v, %v", r.Stats, err)
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -113,7 +110,7 @@ func TestEmptyDirectoriesAreCreatedBeforeCopyAndReconciled(t *testing.T) {
 
 func TestDeleteReconcilesAfterFailedVerificationWhenTargetIsReachable(t *testing.T) {
 	f, cfg, s := setup(t)
-	cfg.Jobs[0].DeletePolicy.Mode = "immediate"
+	cfg.Jobs[0].DeletePolicy.Mode = config.DeleteImmediate
 	f.add("/src/a.jpg", false, 123)
 	useFixtureHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/fs/remove" {
@@ -129,105 +126,71 @@ func TestDeleteReconcilesAfterFailedVerificationWhenTargetIsReachable(t *testing
 	f.mu.Lock()
 	delete(f.nodes, "/src/a.jpg")
 	f.mu.Unlock()
+
+	// Remove succeeds on remote, but post-delete verification fails.
 	r, err := runFixture(t, cfg, s, false)
-	if err == nil || r.Stats.Uncertain != 1 || f.removes != 1 {
-		t.Fatalf("expected uncertain verification: %+v, %v", r, err)
+	if err == nil || r.Stats.Failed != 1 || r.Stats.Deleted != 0 || f.removes != 1 {
+		t.Fatalf("expected failed verification: %+v, %v", r.Stats, err)
 	}
 
+	// Destination root outage prevents marking deletion complete.
 	f.mu.Lock()
 	f.failList = ""
 	delete(f.nodes, "/dst")
 	f.mu.Unlock()
 	r, err = runFixture(t, cfg, s, false)
-	if err == nil || r.Stats.Uncertain != 1 || r.Stats.Deleted != 0 {
-		t.Fatalf("unavailable target root was treated as verified absence: %+v, %v", r, err)
+	if err == nil || r.Stats.Deleted != 0 {
+		t.Fatalf("unavailable target root was treated as verified absence: %+v, %v", r.Stats, err)
 	}
 
+	// Once destination root is reachable (with a.jpg absent), deletion commits without extra remove.
 	f.mu.Lock()
 	f.add("/dst", true, 0)
-	f.add("/src/a.jpg", false, 456)
 	f.mu.Unlock()
 	r, err = runFixture(t, cfg, s, false)
-	if err != nil || r.Stats.Deleted != 1 || r.Stats.Copied != 1 || f.removes != 1 {
-		t.Fatalf("verified absence did not release returned source: %+v, %v", r, err)
+	if err != nil || r.Stats.Deleted != 1 || f.removes != 1 {
+		t.Fatalf("reachable target did not reconcile absence: %+v, %v, removes=%d", r.Stats, err, f.removes)
 	}
 }
 
-func TestRetryWaitPreservesTerminalTaskAndRefreshesSource(t *testing.T) {
+func TestFailedCopyRetriesWithFreshSourceNextRound(t *testing.T) {
 	f, cfg, s := setup(t)
 	f.add("/src/a.jpg", false, 123)
 	f.failCopy = true
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, err := Run(ctx, cfg, cfg.Jobs[0], alist.New(cfg.Alist), s)
-		done <- err
-	}()
-	var waiting *model.Action
-	for ctx.Err() == nil {
-		a, err := s.Active("test", 1, "a.jpg")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if a != nil && a.Phase == "retry_wait" {
-			waiting = a
-			break
-		}
-		time.Sleep(5 * time.Millisecond)
+	if _, err := runFixture(t, cfg, s, false); err == nil {
+		t.Fatal("expected copy failure")
 	}
-	cancel()
-	err := <-done
-	if !errors.Is(err, context.Canceled) || waiting == nil || waiting.TaskID != "" || waiting.RetryAt == nil || !waiting.RetryAt.After(time.Now()) {
-		t.Fatalf("invalid persisted retry: %+v, %v", waiting, err)
+	if f.copies != 2 {
+		t.Fatalf("expected %d in-round attempts, got %d", cfg.Jobs[0].MaxAttempts, f.copies)
 	}
 
-	var previousTask string
-	if err := s.DB.QueryRow("SELECT id FROM alist_tasks").Scan(&previousTask); err != nil {
-		t.Fatal(err)
-	}
-	record, err := s.Task(cfg.Alist.URL, previousTask)
-	if err != nil || record == nil || record.ActionID != waiting.ID || record.State != model.TaskFailed {
-		t.Fatalf("failed attempt lost its task record: %+v, %v", record, err)
-	}
-	elapsed := time.Now().Add(-time.Second)
-	waiting.RetryAt = &elapsed
-	if err := s.SaveAction(waiting); err != nil {
-		t.Fatal(err)
-	}
+	// Source changes before next round; next round copies the updated source cleanly.
 	f.mu.Lock()
 	f.add("/src/a.jpg", false, 456)
 	f.failCopy = false
 	f.mu.Unlock()
-	if _, err := runFixture(t, cfg, s, false); err != nil {
-		t.Fatal(err)
-	}
 	r, err := runFixture(t, cfg, s, false)
-	if err != nil || r.Stats.Skipped != 1 || f.copies != 2 {
-		t.Fatalf("source snapshot stayed stale: %+v, %v", r, err)
+	if err != nil || r.Stats.Copied != 1 || f.nodes["/dst/a.jpg"].Size != 456 {
+		t.Fatalf("next round did not copy updated source: %+v, %v", r.Stats, err)
+	}
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Skipped != 1 || f.copies != 3 {
+		t.Fatalf("source snapshot stayed stale: %+v, %v", r.Stats, err)
 	}
 }
 
-func TestPreviewReportsAttentionAndReclaimsInventory(t *testing.T) {
+func TestPreviewReportsConflictsWithoutMutatingState(t *testing.T) {
 	f, cfg, s := setup(t)
 	f.add("/src/a.jpg", false, 123)
 	f.add("/src/b", false, 123)
 	f.add("/dst/b", true, 0)
-	if err := s.SaveEntry(model.Entry{JobID: "test", Mapping: 1, Rel: "a.jpg", Source: f.nodes["/src/a.jpg"], TargetPending: true}); err != nil {
-		t.Fatal(err)
-	}
-	a := model.Action{ID: model.ID(), JobID: "test", Mapping: 1, RunID: "old", Kind: "copy", Rel: "a.jpg", Phase: "uncertain", ResumePhase: "submitting", CreatedAt: time.Now().UTC()}
-	if err := s.SaveAction(&a); err != nil {
-		t.Fatal(err)
-	}
 	r, err := runFixture(t, cfg, s, true)
 	var attention *model.AttentionError
-	if !errors.As(err, &attention) || r.State != "preview" || r.Stats.Uncertain != 1 || r.Stats.Conflicts != 1 || r.Stats.CopyPlanned != 0 {
-		t.Fatalf("preview did not surface attention: %+v, %v", r, err)
+	if !errors.As(err, &attention) || r.State != model.RunPreview || r.Stats.Conflicts != 1 || r.Stats.CopyPlanned != 1 || f.writes != 0 {
+		t.Fatalf("preview did not surface conflict cleanly: %+v, %v, writes=%d", r, err, f.writes)
 	}
-	var inventories int
-	if err := s.DB.QueryRow("SELECT count(*) FROM scan_entries").Scan(&inventories); err != nil || inventories != 0 {
-		t.Fatalf("preview scan inventory remained: rows=%d, error=%v", inventories, err)
+	if entry, err := s.Entry("test", 1, "a.jpg"); err != nil || entry != nil {
+		t.Fatalf("preview mutated entries: %+v, %v", entry, err)
 	}
 }
 
@@ -239,7 +202,7 @@ func TestUnauthorizedCopyStopsQueuedOperations(t *testing.T) {
 	useFixtureHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/fs/copy" {
 			submitted.Add(1)
-			json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token expired"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token expired"})
 			return
 		}
 		f.handle(w, r)
@@ -247,10 +210,6 @@ func TestUnauthorizedCopyStopsQueuedOperations(t *testing.T) {
 	r, err := runFixture(t, cfg, s, false)
 	if !alist.IsUnauthorized(err) || r.Stats.Failed != 0 || submitted.Load() != 1 {
 		t.Fatalf("authentication failure drained the queue: %+v, %v, submissions=%d", r, err, submitted.Load())
-	}
-	a, err := s.Active("test", 1, "a.jpg")
-	if err != nil || a == nil || a.Phase != "planned" || a.Attempts != 0 {
-		t.Fatalf("rejected submission lost its retryable state: %+v, %v", a, err)
 	}
 }
 
@@ -284,5 +243,191 @@ CREATE TEMP TRIGGER count_job_writes AFTER UPDATE ON jobs BEGIN INSERT INTO writ
 		if err = s.DB.QueryRow("SELECT count(*) FROM writes WHERE table_name=?", table).Scan(&writes); err != nil || writes != 1 {
 			t.Fatalf("unexpected %s writes after disabling twice: %d, %v", table, writes, err)
 		}
+	}
+}
+
+func TestFailedCopySubmissionRetriesNextRound(t *testing.T) {
+	f, cfg, s := setup(t)
+	f.add("/src/a.jpg", false, 123)
+	var failFirstCopy atomic.Bool
+	failFirstCopy.Store(true)
+	useFixtureHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/fs/copy" && failFirstCopy.CompareAndSwap(true, false) {
+			f.mu.Lock()
+			f.add("/dst/a.jpg", false, 123)
+			f.mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "connection lost"})
+			return
+		}
+		f.handle(w, r)
+	})
+
+	// Round 1: copy submission fails without task ID; stops this file for this round.
+	r, err := runFixture(t, cfg, s, false)
+	if err == nil || r.Stats.Failed != 1 || r.Stats.Copied != 0 {
+		t.Fatalf("round 1 expected failed submission: %+v, %v", r.Stats, err)
+	}
+
+	// Round 2: retries cleanly and succeeds even though destination already has a file.
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Copied != 1 || r.Stats.Conflicts != 0 {
+		t.Fatalf("round 2 did not retry failed copy: %+v, %v", r.Stats, err)
+	}
+
+	// Round 3: skips cleanly.
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Skipped != 1 || r.Stats.Copied != 0 {
+		t.Fatalf("round 3 did not settle: %+v, %v", r.Stats, err)
+	}
+}
+
+func TestLostTask404DropsInflightAndRetriesNextRound(t *testing.T) {
+	f, cfg, s := setup(t)
+	f.add("/src/a.jpg", false, 123)
+	j := cfg.Jobs[0]
+	js, err := s.ResolveJob(j, cfg.Alist.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveInflightCopy(model.InflightCopy{
+		JobID: j.ID, Mapping: js.Mapping, Rel: "a.jpg",
+		TaskID: "lost-after-restart", Source: f.nodes["/src/a.jpg"], CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: polling returns 404 -> drops inflight record, fails this round without duplicate copy.
+	r, err := runFixture(t, cfg, s, false)
+	if err == nil || r.Stats.Failed != 1 || f.copies != 0 {
+		t.Fatalf("round 1 expected 404 poll failure: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+	inflight, err := s.InflightCopies(j.ID, js.Mapping)
+	if err != nil || len(inflight) != 0 {
+		t.Fatalf("404 did not remove inflight copy: %+v, %v", inflight, err)
+	}
+
+	// Round 2: submits a fresh copy and succeeds.
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Copied != 1 || f.copies != 1 {
+		t.Fatalf("round 2 did not retry lost task: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+}
+
+func TestTransientPollErrorKeepsInflightAndResumesNextRound(t *testing.T) {
+	f, cfg, s := setup(t)
+	f.add("/src/a.jpg", false, 123)
+	var pollFail atomic.Bool
+	pollFail.Store(true)
+	useFixtureHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/task/copy/info" && pollFail.Load() {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 400, "message": "temporary query error"})
+			return
+		}
+		f.handle(w, r)
+	})
+
+	j := cfg.Jobs[0]
+	js, err := s.ResolveJob(j, cfg.Alist.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.tasks["inflight-1"] = alist.Task{ID: "inflight-1", State: model.TaskRunning}
+	if err := s.SaveInflightCopy(model.InflightCopy{
+		JobID: j.ID, Mapping: js.Mapping, Rel: "a.jpg",
+		TaskID: "inflight-1", Source: f.nodes["/src/a.jpg"], CreatedAt: time.Now().UTC(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: non-404 poll error preserves inflight record so next round resumes polling.
+	r, err := runFixture(t, cfg, s, false)
+	if err == nil || r.Stats.Failed != 1 || f.copies != 0 {
+		t.Fatalf("round 1 expected poll failure: %+v, %v", r.Stats, err)
+	}
+	inflight, err := s.InflightCopies(j.ID, js.Mapping)
+	if err != nil || inflight["a.jpg"].TaskID != "inflight-1" {
+		t.Fatalf("non-404 poll error dropped inflight copy: %+v, %v", inflight, err)
+	}
+
+	// Round 2: polling succeeds and commits without submitting a duplicate copy.
+	pollFail.Store(false)
+	f.mu.Lock()
+	f.add("/dst/a.jpg", false, 123)
+	f.mu.Unlock()
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Copied != 1 || f.copies != 0 {
+		t.Fatalf("round 2 did not resume existing TaskID: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+}
+
+func TestFailedDeleteRetriesNextRoundWhenTargetRemains(t *testing.T) {
+	f, cfg, s := setup(t)
+	cfg.Jobs[0].DeletePolicy.Mode = config.DeleteImmediate
+	f.add("/src/a.jpg", false, 123)
+	var failFirstRemove atomic.Bool
+	failFirstRemove.Store(true)
+	useFixtureHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/fs/remove" && failFirstRemove.CompareAndSwap(true, false) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "connection lost"})
+			return
+		}
+		f.handle(w, r)
+	})
+
+	if _, err := runFixture(t, cfg, s, false); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	delete(f.nodes, "/src/a.jpg")
+	f.mu.Unlock()
+
+	// Round 2: remove fails, target file remains.
+	r, err := runFixture(t, cfg, s, false)
+	if err == nil || r.Stats.Failed != 1 || r.Stats.Deleted != 0 {
+		t.Fatalf("round 2 expected failed delete: %+v, %v", r.Stats, err)
+	}
+
+	// Round 3: automatically retries delete and succeeds.
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Deleted != 1 || f.removes != 1 {
+		t.Fatalf("round 3 did not retry failed delete: %+v, %v, removes=%d", r.Stats, err, f.removes)
+	}
+	if _, exists := f.nodes["/dst/a.jpg"]; exists {
+		t.Fatal("target file was not deleted on retry")
+	}
+}
+
+func TestFailedDeleteClearsWhenSourceReturnsWithTargetPresent(t *testing.T) {
+	f, cfg, s := setup(t)
+	cfg.Jobs[0].DeletePolicy.Mode = config.DeleteImmediate
+	f.add("/src/a.jpg", false, 123)
+	original := f.nodes["/src/a.jpg"]
+	var failFirstRemove atomic.Bool
+	failFirstRemove.Store(true)
+	useFixtureHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/fs/remove" && failFirstRemove.CompareAndSwap(true, false) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 500, "message": "connection lost"})
+			return
+		}
+		f.handle(w, r)
+	})
+
+	if _, err := runFixture(t, cfg, s, false); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	delete(f.nodes, "/src/a.jpg")
+	f.mu.Unlock()
+	if _, err := runFixture(t, cfg, s, false); err == nil {
+		t.Fatal("expected delete failure")
+	}
+
+	// Source returns unchanged while destination file is still present.
+	f.mu.Lock()
+	f.nodes["/src/a.jpg"] = original
+	f.mu.Unlock()
+	r, err := runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Skipped != 1 || r.Stats.Deleted != 0 || f.removes != 0 {
+		t.Fatalf("source return did not cancel pending delete: %+v, %v, removes=%d", r.Stats, err, f.removes)
 	}
 }

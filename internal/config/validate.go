@@ -72,6 +72,9 @@ func (j Job) validate() error {
 	if err := j.DeletePolicy.validate(); err != nil {
 		return err
 	}
+	if j.MinAge < 0 {
+		return fmt.Errorf("job %s: min_age must be >= 0", j.ID)
+	}
 	if j.Interval <= 0 || j.PollInterval <= 0 || j.MaxAttempts < 1 {
 		return fmt.Errorf("job %s: invalid interval/attempts", j.ID)
 	}

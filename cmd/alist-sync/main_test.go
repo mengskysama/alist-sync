@@ -4,7 +4,6 @@ import (
 	"errors"
 	"testing"
 
-	"alist-sync/internal/alist"
 	"alist-sync/internal/config"
 	"alist-sync/internal/model"
 )
@@ -67,13 +66,9 @@ func TestSelectJobs(t *testing.T) {
 }
 
 func TestNeedsAttentionErrorContract(t *testing.T) {
-	for _, err := range []error{
-		&model.AttentionError{Err: errors.New("conflict")},
-		&alist.UncertainError{Err: errors.New("timeout")},
-	} {
-		var attention interface{ NeedsAttention() bool }
-		if !errors.As(err, &attention) || !attention.NeedsAttention() {
-			t.Fatalf("%T does not satisfy NeedsAttention()", err)
-		}
+	err := &model.AttentionError{Err: errors.New("conflict")}
+	var attention interface{ NeedsAttention() bool }
+	if !errors.As(err, &attention) || !attention.NeedsAttention() {
+		t.Fatalf("%T does not satisfy NeedsAttention()", err)
 	}
 }
