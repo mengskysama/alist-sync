@@ -19,6 +19,11 @@ func TestParseCLI(t *testing.T) {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
 
+	ver, err := parseCLI([]string{"version"})
+	if err != nil || ver.command != "version" {
+		t.Fatalf("parseCLI version: got %+v, err=%v", ver, err)
+	}
+
 	for _, bad := range [][]string{
 		nil,
 		{"unknown"},

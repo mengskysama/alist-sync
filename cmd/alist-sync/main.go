@@ -20,6 +20,8 @@ import (
 	"github.com/gofrs/flock"
 )
 
+var version = "dev"
+
 type cliArgs struct {
 	command    string
 	configFile string
@@ -42,6 +44,10 @@ func main() {
 func run(args []string) error {
 	cli, err := parseCLI(args)
 	if err != nil {
+		return err
+	}
+	if cli.command == "version" {
+		_, err := fmt.Fprintln(os.Stdout, version)
 		return err
 	}
 
@@ -86,11 +92,11 @@ func run(args []string) error {
 
 func parseCLI(args []string) (cliArgs, error) {
 	if len(args) < 1 {
-		return cliArgs{}, fmt.Errorf("usage: alist-sync <check|dry_run|run|run_once|status> --config config.yaml [--job ID] [--debug]")
+		return cliArgs{}, fmt.Errorf("usage: alist-sync <check|dry_run|run|run_once|status|version> --config config.yaml [--job ID] [--debug]")
 	}
 	command := args[0]
 	switch command {
-	case "check", "dry_run", "run", "run_once", "status":
+	case "check", "dry_run", "run", "run_once", "status", "version":
 	default:
 		return cliArgs{}, fmt.Errorf("unknown command %q", command)
 	}

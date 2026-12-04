@@ -6,12 +6,14 @@
 
 ## 快速开始
 
-需要 Go 1.25+ 以及一个已挂载源存储和目标存储的 AList 实例。
+需要一个已挂载源存储和目标存储的 AList 实例。
 
-### 1. 编译并准备配置
+### 1. 下载二进制并准备配置
+
+从 [GitHub Releases](https://github.com/mengskysama/alist-sync/releases) 下载对应系统的压缩包（内含 `alist-sync` 和 `config.example.yaml`）并解压：
 
 ```bash
-go build -o bin/alist-sync ./cmd/alist-sync
+tar -xzf alist-sync_*.tar.gz
 cp config.example.yaml config.local.yaml
 ```
 
@@ -30,8 +32,8 @@ export ALIST_TOKEN='your-alist-token'
 先检查 AList 连接、认证和目录路径是否正常，再用 `dry_run` 试跑一次，看看预计会复制、建目录或删除哪些内容。试运行只会扫描对比，不会改动目标存储的文件（本次预览记录会写入本地数据库）。
 
 ```bash
-bin/alist-sync check --config config.local.yaml --job nas-photos
-bin/alist-sync dry_run --config config.local.yaml --job nas-photos
+./alist-sync check --config config.local.yaml --job nas-photos
+./alist-sync dry_run --config config.local.yaml --job nas-photos
 ```
 
 ## 运行与查看状态
@@ -39,14 +41,14 @@ bin/alist-sync dry_run --config config.local.yaml --job nas-photos
 确认试运行结果无误后，用 `run_once` 执行一次同步（会覆盖目标目录里的同名文件）；用 `status` 查看最近 20 次运行记录和最多 200 条未完成或异常的操作：
 
 ```bash
-bin/alist-sync run_once --config config.local.yaml --job nas-photos
-bin/alist-sync status --config config.local.yaml --job nas-photos
+./alist-sync run_once --config config.local.yaml --job nas-photos
+./alist-sync status --config config.local.yaml --job nas-photos
 ```
 
 需要定时自动备份时用 `run`。它会按顺序执行所有已启用的任务，每轮结束后按各任务的 `interval` 等待下次同步。加上 `--job ID` 可只运行指定任务：
 
 ```bash
-bin/alist-sync run --config config.local.yaml
+./alist-sync run --config config.local.yaml
 ```
 
 同一个数据库同时只允许运行一个 `dry_run`、`run_once` 或 `run` 进程，避免并发冲突；`status` 可以随时查看。修改配置文件后需要重启进程生效。
@@ -78,7 +80,12 @@ bin/alist-sync run --config config.local.yaml
 
 ## 开发
 
-执行 `go test ./...` 运行测试。
+需要 Go 1.25+：
+
+```bash
+go test ./...
+go build -o bin/alist-sync ./cmd/alist-sync
+```
 
 - [项目架构](docs/000-项目架构.md)
 - [单向同步实现方案](docs/001-单向同步实现方案.md)
