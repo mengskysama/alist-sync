@@ -117,7 +117,7 @@ type Job struct {
 	Destination  Endpoint     `yaml:"destination"`
 	Compare      string       `yaml:"compare"`
 	MinAge       Duration     `yaml:"min_age"`
-	Interval     Duration     `yaml:"interval"`
+	Cron         string       `yaml:"cron"`
 	DeletePolicy DeletePolicy `yaml:"delete_policy"`
 	Include      []string     `yaml:"include"`
 	Exclude      []string     `yaml:"exclude"`

@@ -39,7 +39,7 @@ type rawJob struct {
 	Destination  rawEndpoint     `yaml:"destination"`
 	Compare      string          `yaml:"compare"`
 	MinAge       *Duration       `yaml:"min_age"`
-	Interval     *Duration       `yaml:"interval"`
+	Cron         *string         `yaml:"cron"`
 	DeletePolicy rawDeletePolicy `yaml:"delete_policy"`
 	Include      []string        `yaml:"include"`
 	Exclude      []string        `yaml:"exclude"`
@@ -78,7 +78,7 @@ func (r rawJob) toJob() (Job, error) {
 		Source:       r.Source.withDefaults(10 * time.Second),
 		Destination:  r.Destination.withDefaults(5 * time.Second),
 		Compare:      CompareSizeMtime,
-		Interval:     Duration(6 * time.Hour),
+		Cron:         DefaultCron,
 		DeletePolicy: DeletePolicy{Mode: mode},
 		Include:      r.Include,
 		Exclude:      r.Exclude,
@@ -94,8 +94,8 @@ func (r rawJob) toJob() (Job, error) {
 	if r.MinAge != nil {
 		j.MinAge = *r.MinAge
 	}
-	if r.Interval != nil {
-		j.Interval = *r.Interval
+	if r.Cron != nil {
+		j.Cron = *r.Cron
 	}
 	if r.DeletePolicy.DelayDays != nil {
 		j.DeletePolicy.DelayDays = *r.DeletePolicy.DelayDays

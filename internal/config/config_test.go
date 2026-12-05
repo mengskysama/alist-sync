@@ -37,6 +37,9 @@ jobs:
 		{"negative min_age", base + "    min_age: -1h\n", true, 0},
 		{"negative day min_age", base + "    min_age: -1d\n", true, 0},
 		{"invalid day duration", base + "    min_age: 1d2d\n", true, 0},
+		{"invalid cron fields", base + "    cron: \"0 10 * *\"\n", true, 0},
+		{"invalid cron impossible date", base + "    cron: \"0 0 31 2 *\"\n", true, 0},
+		{"old interval rejected", base + "    interval: 6h\n", true, 0},
 		{"source destination overlap", strings.Replace(base, "mount: /backup, path: /photos", "mount: /source, path: /Photos", 1), true, 0},
 		{"cross-job destination overlap", base + "  - id: videos\n    source: {mount: /source, path: /Videos}\n    destination: {mount: /backup, path: /photos/sub}\n", true, 0},
 		{"duplicate job id", base + "  - id: photos\n    source: {mount: /source, path: /Other}\n    destination: {mount: /backup, path: /other}\n", true, 0},
@@ -79,6 +82,9 @@ jobs:
 			}
 			if c.Jobs[0].MinAge.Value() != 0 {
 				t.Fatalf("min_age default must be 0, got %s", c.Jobs[0].MinAge.Value())
+			}
+			if c.Jobs[0].Cron != DefaultCron {
+				t.Fatalf("cron default=%q, want %q", c.Jobs[0].Cron, DefaultCron)
 			}
 			wantDB := filepath.Join(dir, "data", "alist-sync.db")
 			if c.State.Database != wantDB {

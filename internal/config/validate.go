@@ -75,8 +75,11 @@ func (j Job) validate() error {
 	if j.MinAge < 0 {
 		return fmt.Errorf("job %s: min_age must be >= 0", j.ID)
 	}
-	if j.Interval <= 0 || j.PollInterval <= 0 || j.MaxAttempts < 1 {
-		return fmt.Errorf("job %s: invalid interval/attempts", j.ID)
+	if _, err := ParseCron(j.Cron); err != nil {
+		return fmt.Errorf("job %s: %w", j.ID, err)
+	}
+	if j.PollInterval <= 0 || j.MaxAttempts < 1 {
+		return fmt.Errorf("job %s: invalid poll_interval/max_attempts", j.ID)
 	}
 	if err := validatePatterns(j.Include); err != nil {
 		return err

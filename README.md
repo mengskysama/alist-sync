@@ -45,7 +45,7 @@ export ALIST_TOKEN='your-alist-token'
 ./alist-sync status --config config.local.yaml --job nas-photos
 ```
 
-需要定时自动备份时用 `run`。它会按顺序执行所有已启用的任务，每轮结束后按各任务的 `interval` 等待下次同步。加上 `--job ID` 可只运行指定任务：
+需要定时自动备份时用 `run`。它会按各任务的 `cron` 定时表达式（按进程本地 / `TZ` 时区）串行执行已启用的任务。加上 `--job ID` 可只运行指定任务：
 
 ```bash
 ./alist-sync run --config config.local.yaml
@@ -57,7 +57,7 @@ export ALIST_TOKEN='your-alist-token'
 
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `interval` | `6h` | `run` 模式下，同一任务两轮同步之间的等待时间 |
+| `cron` | `0 */6 * * *` | `run` 模式下的 5 位 cron 定时表达式（分 时 日 月 周，按本地 / `TZ` 时区），例如 `0 10 * * 1` 表示每周一 10:00 |
 | `compare` | `size_mtime` | 判断文件是否变化的依据：`size_mtime` 对比大小和修改时间，`mtime` 只看修改时间 |
 | `min_age` | `0s` | 只同步修改时间早于指定时长的稳定文件，避免同步仍在下载或写入中的文件，支持 `30m`、`1h`、`1d` 等格式；`0s` 表示不限制 |
 | `include` | 空 | 仅同步匹配的源目录相对路径，支持 `**` |
