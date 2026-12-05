@@ -11,12 +11,10 @@ import (
 )
 
 type rawConfig struct {
-	Version int   `yaml:"version"`
-	Alist   Alist `yaml:"alist"`
-	State   struct {
-		Database string `yaml:"database"`
-	} `yaml:"state"`
-	Jobs []rawJob `yaml:"jobs"`
+	Version int      `yaml:"version"`
+	Alist   Alist    `yaml:"alist"`
+	State   State    `yaml:"state"`
+	Jobs    []rawJob `yaml:"jobs"`
 }
 
 type rawEndpoint struct {

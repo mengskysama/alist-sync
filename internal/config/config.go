@@ -80,49 +80,50 @@ const (
 )
 
 type Endpoint struct {
-	Mount        string   `yaml:"mount"`
-	Path         string   `yaml:"path"`
-	ListInterval Duration `yaml:"list_interval"`
-	ListPageSize int      `yaml:"list_page_size"`
+	Mount        string   `yaml:"mount" json:"mount"`
+	Path         string   `yaml:"path" json:"path"`
+	ListInterval Duration `yaml:"list_interval" json:"list_interval"`
+	ListPageSize int      `yaml:"list_page_size" json:"list_page_size"`
 }
 
 func (e Endpoint) Root() string { return path.Join(e.Mount, strings.TrimPrefix(e.Path, "/")) }
 
 type DeletePolicy struct {
-	Mode      string `yaml:"mode"`
-	DelayDays int    `yaml:"delay_days"`
+	Mode      string `yaml:"mode" json:"mode"`
+	DelayDays int    `yaml:"delay_days" json:"delay_days"`
 }
 type Alist struct {
-	URL            string   `yaml:"url"`
-	TokenEnv       string   `yaml:"token_env"`
-	UsernameEnv    string   `yaml:"username_env"`
-	PasswordEnv    string   `yaml:"password_env"`
-	ClientID       string   `yaml:"client_id"`
-	RequestTimeout Duration `yaml:"request_timeout"`
-	Concurrency    int      `yaml:"concurrency"`
+	URL            string   `yaml:"url" json:"url"`
+	TokenEnv       string   `yaml:"token_env" json:"token_env"`
+	UsernameEnv    string   `yaml:"username_env" json:"username_env"`
+	PasswordEnv    string   `yaml:"password_env" json:"password_env"`
+	ClientID       string   `yaml:"client_id" json:"client_id"`
+	RequestTimeout Duration `yaml:"request_timeout" json:"request_timeout"`
+	Concurrency    int      `yaml:"concurrency" json:"concurrency"`
+}
+type State struct {
+	Database string `yaml:"database" json:"database"`
 }
 type Config struct {
-	Version int   `yaml:"version"`
-	Alist   Alist `yaml:"alist"`
-	State   struct {
-		Database string `yaml:"database"`
-	} `yaml:"state"`
-	Jobs []Job `yaml:"jobs"`
+	Version int   `yaml:"version" json:"version"`
+	Alist   Alist `yaml:"alist" json:"alist"`
+	State   State `yaml:"state" json:"state"`
+	Jobs    []Job `yaml:"jobs" json:"jobs"`
 }
 type Job struct {
-	ID           string       `yaml:"id"`
-	Name         string       `yaml:"name"`
-	Enabled      bool         `yaml:"enabled"`
-	Source       Endpoint     `yaml:"source"`
-	Destination  Endpoint     `yaml:"destination"`
-	Compare      string       `yaml:"compare"`
-	MinAge       Duration     `yaml:"min_age"`
-	Cron         string       `yaml:"cron"`
-	DeletePolicy DeletePolicy `yaml:"delete_policy"`
-	Include      []string     `yaml:"include"`
-	Exclude      []string     `yaml:"exclude"`
-	PollInterval Duration     `yaml:"poll_interval"`
-	MaxAttempts  int          `yaml:"max_attempts"`
+	ID           string       `yaml:"id" json:"id"`
+	Name         string       `yaml:"name" json:"name"`
+	Enabled      bool         `yaml:"enabled" json:"enabled"`
+	Source       Endpoint     `yaml:"source" json:"source"`
+	Destination  Endpoint     `yaml:"destination" json:"destination"`
+	Compare      string       `yaml:"compare" json:"compare"`
+	MinAge       Duration     `yaml:"min_age" json:"min_age"`
+	Cron         string       `yaml:"cron" json:"cron"`
+	DeletePolicy DeletePolicy `yaml:"delete_policy" json:"delete_policy"`
+	Include      []string     `yaml:"include" json:"include"`
+	Exclude      []string     `yaml:"exclude" json:"exclude"`
+	PollInterval Duration     `yaml:"poll_interval" json:"poll_interval"`
+	MaxAttempts  int          `yaml:"max_attempts" json:"max_attempts"`
 }
 
 func Overlap(a, b string) bool { return Within(a, b) || Within(b, a) }

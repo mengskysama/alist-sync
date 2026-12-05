@@ -752,3 +752,38 @@ func TestMinAgeSkipsRecentFilesUntilSettled(t *testing.T) {
 		t.Fatalf("round 3 settled update did not sync: %+v, %v", r.Stats, err)
 	}
 }
+
+func TestRunConfigSerializesSnakeCaseJSON(t *testing.T) {
+	_, cfg, s := setup(t)
+	r, err := runFixture(t, cfg, s, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	cfgMap, ok := decoded["config"].(map[string]any)
+	if !ok {
+		t.Fatalf("missing config object: %s", raw)
+	}
+	alistMap, ok := cfgMap["alist"].(map[string]any)
+	if !ok || alistMap["request_timeout"] == nil || alistMap["token_env"] == nil {
+		t.Fatalf("expected snake_case alist keys: %s", raw)
+	}
+	jobMap, ok := cfgMap["job"].(map[string]any)
+	if !ok || jobMap["poll_interval"] == nil || jobMap["max_attempts"] == nil {
+		t.Fatalf("expected snake_case job keys: %s", raw)
+	}
+	policyMap, ok := jobMap["delete_policy"].(map[string]any)
+	if !ok || policyMap["mode"] == nil || policyMap["delay_days"] == nil {
+		t.Fatalf("expected snake_case delete_policy keys: %s", raw)
+	}
+	if _, hasPascal := cfgMap["Alist"]; hasPascal {
+		t.Fatalf("unexpected PascalCase config key: %s", raw)
+	}
+}

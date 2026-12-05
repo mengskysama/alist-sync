@@ -31,8 +31,8 @@ func run(ctx context.Context, cfg *config.Config, j config.Job, c *alist.Client,
 		State:   model.RunScanning,
 		Preview: preview,
 		Config: struct {
-			Alist config.Alist
-			Job   config.Job
+			Alist config.Alist `json:"alist"`
+			Job   config.Job   `json:"job"`
 		}{cfg.Alist, j},
 		StartedAt: time.Now().UTC(),
 	}
