@@ -267,6 +267,8 @@ func (s *Store) InflightCopies(job string, mapping int) (map[string]model.Inflig
 	return result, nil
 }
 
+const MaxInflightList = 200
+
 func (s *Store) ListInflightCopies(job string) ([]model.InflightCopy, error) {
 	query := "SELECT data FROM inflight_copies"
 	var args []any
@@ -274,6 +276,7 @@ func (s *Store) ListInflightCopies(job string) ([]model.InflightCopy, error) {
 		query += " WHERE job_id=?"
 		args = append(args, job)
 	}
-	query += " ORDER BY created,rel LIMIT 200"
+	query += " ORDER BY created,rel LIMIT ?"
+	args = append(args, MaxInflightList)
 	return readAll[model.InflightCopy](s.q, query, args...)
 }

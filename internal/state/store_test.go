@@ -216,3 +216,37 @@ func TestPruneRunsKeepsLatestPerJob(t *testing.T) {
 		t.Fatalf("job-b runs were affected: %+v, %v", runsB, err)
 	}
 }
+
+func TestListInflightCopiesRespectsMaxInflightList(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	if err := s.Transaction(func(tx *Store) error {
+		for i := range MaxInflightList + 5 {
+			if err := tx.SaveInflightCopy(model.InflightCopy{
+				JobID:     "job-a",
+				Mapping:   1,
+				Rel:       fmt.Sprintf("file-%03d.jpg", i),
+				TaskID:    fmt.Sprintf("tid-%03d", i),
+				CreatedAt: base.Add(time.Duration(i) * time.Second),
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.ListInflightCopies("job-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != MaxInflightList {
+		t.Fatalf("len(ListInflightCopies)=%d, want %d", len(got), MaxInflightList)
+	}
+}

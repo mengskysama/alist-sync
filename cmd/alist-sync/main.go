@@ -188,7 +188,7 @@ func runStatus(cfg *config.Config, jobID string, output *json.Encoder) error {
 	if err != nil {
 		return err
 	}
-	return output.Encode(map[string]any{"runs": runs, "inflight_copies": inflight, "inflight_limit": 200})
+	return output.Encode(map[string]any{"runs": runs, "inflight_copies": inflight, "inflight_limit": state.MaxInflightList})
 }
 
 func runScheduled(ctx context.Context, jobID string, cfg *config.Config, output *json.Encoder) error {
