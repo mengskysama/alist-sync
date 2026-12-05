@@ -121,3 +121,98 @@ func TestEmptyStatusQueriesReturnNonNilSlices(t *testing.T) {
 		t.Fatalf("expected non-nil empty inflight slice, got %#v, %v", inflight, err)
 	}
 }
+
+func TestFailInterruptedRunsMarksOnlyInProgressRunsFailed(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	doneAt := base.Add(time.Minute)
+	seed := []model.Run{
+		{ID: "r-scan", JobID: "j1", State: model.RunScanning, StartedAt: base},
+		{ID: "r-plan", JobID: "j1", State: model.RunPlanning, StartedAt: base.Add(time.Second)},
+		{ID: "r-exec", JobID: "j1", State: model.RunExecuting, StartedAt: base.Add(2 * time.Second)},
+		{ID: "r-done", JobID: "j1", State: model.RunFinished, StartedAt: base.Add(3 * time.Second), EndedAt: &doneAt},
+		{ID: "r-prev", JobID: "j1", State: model.RunPreview, Preview: true, StartedAt: base.Add(4 * time.Second), EndedAt: &doneAt},
+		{ID: "r-fail", JobID: "j1", State: model.RunFailed, StartedAt: base.Add(5 * time.Second), EndedAt: &doneAt, Error: "original error"},
+	}
+	for _, r := range seed {
+		if err := s.SaveRun(r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.FailInterruptedRuns(); err != nil {
+		t.Fatal(err)
+	}
+
+	runs, err := s.LatestRuns("j1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]model.Run{}
+	for _, r := range runs {
+		byID[r.ID] = r
+	}
+	for _, id := range []string{"r-scan", "r-plan", "r-exec"} {
+		r := byID[id]
+		if r.State != model.RunFailed || r.EndedAt == nil || r.Error == "" {
+			t.Fatalf("interrupted run %s was not failed cleanly: %+v", id, r)
+		}
+		var colState string
+		if err := s.DB.QueryRow("SELECT state FROM runs WHERE id=?", id).Scan(&colState); err != nil || colState != string(model.RunFailed) {
+			t.Fatalf("runs.state column for %s = %q, %v", id, colState, err)
+		}
+	}
+	if byID["r-done"].State != model.RunFinished || !byID["r-done"].EndedAt.Equal(doneAt) {
+		t.Fatalf("finished run modified: %+v", byID["r-done"])
+	}
+	if byID["r-prev"].State != model.RunPreview || !byID["r-prev"].EndedAt.Equal(doneAt) {
+		t.Fatalf("preview run modified: %+v", byID["r-prev"])
+	}
+	if byID["r-fail"].Error != "original error" || !byID["r-fail"].EndedAt.Equal(doneAt) {
+		t.Fatalf("failed run modified: %+v", byID["r-fail"])
+	}
+}
+
+func TestPruneRunsKeepsLatestPerJob(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 5 {
+		if err := s.SaveRun(model.Run{
+			ID:        fmt.Sprintf("a-%d", i),
+			JobID:     "job-a",
+			State:     model.RunFinished,
+			StartedAt: base.Add(time.Duration(i) * time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.SaveRun(model.Run{ID: "b-0", JobID: "job-b", State: model.RunFinished, StartedAt: base}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.PruneRuns("job-a", 2); err != nil {
+		t.Fatal(err)
+	}
+
+	runsA, err := s.LatestRuns("job-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runsA) != 2 || runsA[0].ID != "a-4" || runsA[1].ID != "a-3" {
+		t.Fatalf("unexpected remaining runs for job-a: %+v", runsA)
+	}
+	runsB, err := s.LatestRuns("job-b")
+	if err != nil || len(runsB) != 1 || runsB[0].ID != "b-0" {
+		t.Fatalf("job-b runs were affected: %+v, %v", runsB, err)
+	}
+}

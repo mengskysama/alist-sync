@@ -213,6 +213,9 @@ func runJobs(ctx context.Context, cfg *config.Config, jobs []config.Job, preview
 	defer closeStore()
 
 	if !preview {
+		if err := s.FailInterruptedRuns(); err != nil {
+			return err
+		}
 		if err := app.Disable(s, cfg); err != nil {
 			return err
 		}

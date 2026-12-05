@@ -60,6 +60,9 @@ func run(ctx context.Context, cfg *config.Config, j config.Job, c *alist.Client,
 			}
 		}
 		saveErr := s.SaveRun(*r)
+		if err := s.PruneRuns(j.ID, state.MaxRunsPerJob); err != nil {
+			slog.Warn("prune old runs failed", "job", j.ID, "error", err)
+		}
 		return r, errors.Join(cause, saveErr)
 	}
 

@@ -26,6 +26,9 @@ func scheduleWith(
 	now func() time.Time,
 	wait func(context.Context, time.Duration) error,
 ) error {
+	if err := s.FailInterruptedRuns(); err != nil {
+		return err
+	}
 	if err := Disable(s, cfg); err != nil {
 		return err
 	}

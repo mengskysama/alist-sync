@@ -49,6 +49,16 @@ func TestScheduleExecutesFilteredEnabledJobsAndPersistsDisabled(t *testing.T) {
 		},
 	}
 
+	// Seed an interrupted run from a previous crashed process.
+	if err := s.SaveRun(model.Run{
+		ID:        "crashed-run",
+		JobID:     "target-job",
+		State:     model.RunExecuting,
+		StartedAt: time.Date(2026, 12, 4, 0, 0, 0, 0, time.UTC),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
 	// Start on Saturday 2026-12-05 12:00 +08:00; next Monday 10:00 is 46h away.
 	loc := time.FixedZone("CST", 8*3600)
 	var mu sync.Mutex
@@ -97,5 +107,21 @@ func TestScheduleExecutesFilteredEnabledJobsAndPersistsDisabled(t *testing.T) {
 	}
 	if disabled, err := s.Job("disabled-job"); err != nil || disabled == nil {
 		t.Fatalf("disabled job state was not persisted on startup: %+v, %v", disabled, err)
+	}
+	runs, err := s.LatestRuns("target-job")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundCrashed := false
+	for _, r := range runs {
+		if r.ID == "crashed-run" {
+			foundCrashed = true
+			if r.State != model.RunFailed || r.EndedAt == nil {
+				t.Fatalf("interrupted run was not marked failed on startup: %+v", r)
+			}
+		}
+	}
+	if !foundCrashed {
+		t.Fatalf("crashed run missing from history: %+v", runs)
 	}
 }

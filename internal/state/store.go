@@ -168,6 +168,8 @@ func (s *Store) SaveRun(r model.Run) error {
 	return err
 }
 
+const MaxRunsPerJob = 200
+
 func (s *Store) LatestRuns(job string) ([]model.Run, error) {
 	query := "SELECT data FROM runs"
 	var args []any
@@ -177,6 +179,43 @@ func (s *Store) LatestRuns(job string) ([]model.Run, error) {
 	}
 	query += " ORDER BY created DESC LIMIT 20"
 	return readAll[model.Run](s.q, query, args...)
+}
+
+func (s *Store) FailInterruptedRuns() error {
+	return s.Transaction(func(tx *Store) error {
+		stale, err := readAll[model.Run](
+			tx.q,
+			"SELECT data FROM runs WHERE state IN (?,?,?)",
+			string(model.RunScanning), string(model.RunPlanning), string(model.RunExecuting),
+		)
+		if err != nil {
+			return err
+		}
+		if len(stale) == 0 {
+			return nil
+		}
+		now := time.Now().UTC()
+		for _, r := range stale {
+			r.State = model.RunFailed
+			r.EndedAt = &now
+			r.Error = "interrupted before completion"
+			if err := tx.SaveRun(r); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (s *Store) PruneRuns(jobID string, keep int) error {
+	if keep < 1 {
+		return nil
+	}
+	_, err := s.q.Exec(
+		"DELETE FROM runs WHERE job_id=? AND id NOT IN (SELECT id FROM runs WHERE job_id=? ORDER BY created DESC, id DESC LIMIT ?)",
+		jobID, jobID, keep,
+	)
+	return err
 }
 
 func (s *Store) Entry(job string, mapping int, rel string) (*model.Entry, error) {
