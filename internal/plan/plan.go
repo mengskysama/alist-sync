@@ -41,6 +41,15 @@ func Build(s *state.Store, j config.Job, js model.JobState, inv scan.Inventory, 
 	var entryUpdates []model.Entry
 	var staleInflight []string
 	usedInflight := map[string]bool{}
+	conflictedDirs := map[string]bool{}
+	recordDirConflict := func(dir, reason string) {
+		if conflictedDirs[dir] {
+			return
+		}
+		conflictedDirs[dir] = true
+		r.Stats.Conflicts++
+		slog.Warn("conflict", "job", j.ID, "path", dir, "reason", reason)
+	}
 
 	// Pass 1: plan copies, resumes, and empty directories in path order.
 	sourcePaths := sortedKeys(inv.Source)
@@ -55,10 +64,18 @@ func Build(s *state.Store, j config.Job, js model.JobState, inv scan.Inventory, 
 			entryUpdates = append(entryUpdates, base)
 		}
 
+		if anc, ok := conflictingAncestor(rel, inv.Target); ok {
+			recordDirConflict(anc, "file/directory type mismatch")
+			continue
+		}
 		dst, hasDst := inv.Target[rel]
 		if hasDst && dst.Object.IsDir != item.Object.IsDir {
-			r.Stats.Conflicts++
-			slog.Warn("conflict", "job", j.ID, "path", rel, "reason", "file/directory type mismatch")
+			if item.Object.IsDir {
+				recordDirConflict(rel, "file/directory type mismatch")
+			} else {
+				r.Stats.Conflicts++
+				slog.Warn("conflict", "job", j.ID, "path", rel, "reason", "file/directory type mismatch")
+			}
 			continue
 		}
 		if item.Object.IsDir {
@@ -114,6 +131,10 @@ func Build(s *state.Store, j config.Job, js model.JobState, inv scan.Inventory, 
 			continue
 		}
 
+		if anc, ok := conflictingAncestor(rel, inv.Target); ok {
+			recordDirConflict(anc, "file/directory type mismatch")
+			continue
+		}
 		if dst, hasDst := inv.Target[rel]; hasDst && dst.Object.IsDir {
 			r.Stats.Conflicts++
 			slog.Warn("conflict", "job", j.ID, "path", rel, "reason", "missing source has directory at destination")
@@ -185,6 +206,19 @@ func sourceUnchanged(current, saved model.Object, mode string) bool {
 		return false
 	}
 	return current.Modified.Equal(saved.Modified) && (mode == config.CompareMtime || current.Size == saved.Size)
+}
+
+func conflictingAncestor(rel string, target map[string]model.ScanEntry) (string, bool) {
+	for i := range len(rel) {
+		if rel[i] != '/' {
+			continue
+		}
+		anc := rel[:i]
+		if dst, ok := target[anc]; ok && !dst.Object.IsDir {
+			return anc, true
+		}
+	}
+	return "", false
 }
 
 func sortedKeys[V any](m map[string]V) []string {

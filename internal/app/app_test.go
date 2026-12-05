@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -629,6 +630,44 @@ func TestTypeConflictAndTargetSizeMismatch(t *testing.T) {
 		r, err := runFixture(t, cfg, s, false)
 		if err == nil || r.Stats.Conflicts != 1 || f.copies != 0 {
 			t.Fatalf("type mismatch was not flagged as conflict: %+v, %v, copies=%d", r.Stats, err, f.copies)
+		}
+	})
+
+	t.Run("file at target ancestor prunes all descendants without copying or mkdir", func(t *testing.T) {
+		for _, include := range [][]string{nil, {"**/*.jpg"}} {
+			f, cfg, s := setup(t)
+			cfg.Jobs[0].Include = include
+			f.add("/src/dir", true, 0)
+			f.add("/src/dir/a.jpg", false, 123)
+			f.add("/src/dir/sub", true, 0)
+			f.add("/src/dir/sub/b.jpg", false, 456)
+			f.add("/src/dir/empty", true, 0)
+			f.add("/dst/dir", false, 9)
+
+			r, err := runFixture(t, cfg, s, false)
+			var attention *model.AttentionError
+			if !errors.As(err, &attention) || r.Stats.Conflicts != 1 || r.Stats.CopyPlanned != 0 || r.Stats.MkdirPlanned != 0 || r.Stats.Failed != 0 || f.writes != 0 {
+				t.Fatalf("include=%v: ancestor conflict was not pruned cleanly: %+v, %v, writes=%d", include, r.Stats, err, f.writes)
+			}
+		}
+	})
+
+	t.Run("file at target ancestor blocks descendant deletion with conflict", func(t *testing.T) {
+		f, cfg, s := setup(t)
+		cfg.Jobs[0].DeletePolicy.Mode = config.DeleteImmediate
+		f.add("/src/dir", true, 0)
+		f.add("/src/dir/a.jpg", false, 123)
+		if _, err := runFixture(t, cfg, s, false); err != nil {
+			t.Fatal(err)
+		}
+		delete(f.nodes, "/src/dir/a.jpg")
+		delete(f.nodes, "/dst/dir/a.jpg")
+		f.add("/dst/dir", false, 9)
+
+		r, err := runFixture(t, cfg, s, false)
+		var attention *model.AttentionError
+		if !errors.As(err, &attention) || r.Stats.Conflicts != 1 || r.Stats.DeletePlanned != 0 || f.removes != 0 {
+			t.Fatalf("ancestor file at destination did not block deletion with conflict: %+v, %v, removes=%d", r.Stats, err, f.removes)
 		}
 	})
 
