@@ -122,12 +122,16 @@ func (e *Executor) runFileOps(ctx context.Context, cancel context.CancelCauseFun
 func (e *Executor) runCopy(ctx context.Context, j config.Job, js model.JobState, op plan.CopyOp) error {
 	slog.Info("executing", "job", j.ID, "path", op.Rel, "kind", "copy", "reason", op.Reason)
 
-	// If resuming a previous AList task, poll it first before attempting any new copy.
+	// If resuming a previous AList task, poll it to completion without resubmitting stale metadata.
 	if op.Inflight != nil {
 		succeeded, err := e.pollTask(ctx, j, js, op.Rel, op.Source, op.Inflight.TaskID)
-		if succeeded || err != nil {
+		if err != nil {
 			return err
 		}
+		if succeeded {
+			return nil
+		}
+		return fmt.Errorf("resumed AList copy task %s did not succeed", op.Inflight.TaskID)
 	}
 
 	final := path.Join(j.Destination.Root(), op.Rel)

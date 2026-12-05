@@ -431,3 +431,68 @@ func TestFailedDeleteClearsWhenSourceReturnsWithTargetPresent(t *testing.T) {
 		t.Fatalf("source return did not cancel pending delete: %+v, %v, removes=%d", r.Stats, err, f.removes)
 	}
 }
+
+func TestFailedResumedInflightRespectsMinAgeAndFreshSnapshot(t *testing.T) {
+	f, cfg, s := setup(t)
+	cfg.Jobs[0].MinAge = config.Duration(time.Hour)
+	now := time.Now().UTC()
+
+	// Original source snapshot from the earlier interrupted run.
+	oldSrc := model.Object{ID: "old-id", Name: "a.jpg", Size: 100, Modified: now.Add(-2 * time.Hour)}
+	// Current source file was modified 5 minutes ago (younger than min_age).
+	f.add("/src/a.jpg", false, 250)
+	curSrc := f.nodes["/src/a.jpg"]
+	curSrc.Modified = now.Add(-5 * time.Minute)
+	f.nodes["/src/a.jpg"] = curSrc
+
+	j := cfg.Jobs[0]
+	js, err := s.ResolveJob(j, cfg.Alist.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.tasks["failed-resumed"] = alist.Task{ID: "failed-resumed", State: model.TaskFailed, Error: "remote error"}
+	if err := s.SaveInflightCopy(model.InflightCopy{
+		JobID: j.ID, Mapping: js.Mapping, Rel: "a.jpg",
+		TaskID: "failed-resumed", Source: oldSrc, CreatedAt: now.Add(-time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Round 1: resumed task failed -> clears inflight and fails round without bypassing min_age.
+	r, err := runFixture(t, cfg, s, false)
+	if err == nil || r.Stats.Failed != 1 || r.Stats.Copied != 0 || f.copies != 0 {
+		t.Fatalf("round 1 should not resubmit failed resumed task immediately: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+	if inflight, err := s.InflightCopies(j.ID, js.Mapping); err != nil || len(inflight) != 0 {
+		t.Fatalf("failed resumed inflight copy was not cleared: %+v, %v", inflight, err)
+	}
+	if _, exists := f.tasks["failed-resumed"]; exists {
+		t.Fatal("failed resumed remote task was not cleaned up")
+	}
+
+	// Round 2: source file is still younger than min_age -> skipped cleanly.
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Skipped != 1 || r.Stats.Copied != 0 || f.copies != 0 {
+		t.Fatalf("round 2 did not respect min_age: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+
+	// Round 3: once source file settles past min_age, copies with fresh snapshot.
+	f.mu.Lock()
+	curSrc.Modified = now.Add(-90 * time.Minute)
+	f.nodes["/src/a.jpg"] = curSrc
+	f.mu.Unlock()
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Copied != 1 || f.copies != 1 {
+		t.Fatalf("round 3 did not copy settled file: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+	entry, err := s.Entry(j.ID, js.Mapping, "a.jpg")
+	if err != nil || entry == nil || entry.Source.Size != 250 {
+		t.Fatalf("entry did not record fresh source snapshot: %+v, %v", entry, err)
+	}
+
+	// Round 4: unchanged fresh snapshot skips without recopying.
+	r, err = runFixture(t, cfg, s, false)
+	if err != nil || r.Stats.Skipped != 1 || r.Stats.Copied != 0 || f.copies != 1 {
+		t.Fatalf("round 4 recopied settled file: %+v, %v, copies=%d", r.Stats, err, f.copies)
+	}
+}
