@@ -1,8 +1,13 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"alist-sync/internal/config"
 	"alist-sync/internal/model"
@@ -70,5 +75,29 @@ func TestNeedsAttentionErrorContract(t *testing.T) {
 	var attention interface{ NeedsAttention() bool }
 	if !errors.As(err, &attention) || !attention.NeedsAttention() {
 		t.Fatalf("%T does not satisfy NeedsAttention()", err)
+	}
+}
+
+func TestRunScheduledExitsCleanlyOnContextCancel(t *testing.T) {
+	cfg := &config.Config{
+		Version: 1,
+		Alist:   config.Alist{URL: "http://127.0.0.1:5244", RequestTimeout: config.Duration(time.Second), Concurrency: 1},
+		State:   config.State{Database: filepath.Join(t.TempDir(), "state.db")},
+		Jobs: []config.Job{{
+			ID:           "photos",
+			Enabled:      true,
+			Source:       config.Endpoint{Mount: "/src"},
+			Destination:  config.Endpoint{Mount: "/dst"},
+			Compare:      config.CompareSizeMtime,
+			Cron:         config.DefaultCron,
+			DeletePolicy: config.DeletePolicy{Mode: config.DeleteKeep},
+			PollInterval: config.Duration(time.Second),
+			MaxAttempts:  1,
+		}},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := runScheduled(ctx, "", cfg, json.NewEncoder(io.Discard)); err != nil {
+		t.Fatalf("runScheduled returned %v on canceled context, want nil", err)
 	}
 }

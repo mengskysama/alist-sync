@@ -198,11 +198,16 @@ func runScheduled(ctx context.Context, jobID string, cfg *config.Config, output 
 	}
 	defer closeStore()
 
-	return app.Schedule(ctx, jobID, cfg, s, func(r *model.Run) {
+	err = app.Schedule(ctx, jobID, cfg, s, func(r *model.Run) {
 		if err := output.Encode(r); err != nil {
 			slog.Error("write result", "error", err)
 		}
 	})
+	if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+		slog.Info("alist-sync stopped")
+		return nil
+	}
+	return err
 }
 
 func runJobs(ctx context.Context, cfg *config.Config, jobs []config.Job, preview bool, output *json.Encoder) error {

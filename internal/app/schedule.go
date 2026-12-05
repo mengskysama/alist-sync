@@ -54,6 +54,7 @@ func scheduleWith(
 		jobs = append(jobs, scheduledJob{job: j, cron: c, next: nextRun})
 	}
 	if len(jobs) == 0 {
+		slog.Warn("no enabled jobs scheduled; waiting for shutdown signal")
 		<-ctx.Done()
 		return ctx.Err()
 	}
