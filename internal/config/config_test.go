@@ -112,6 +112,25 @@ func TestHiddenFilesAndDirectoriesExcluded(t *testing.T) {
 	}
 }
 
+func TestTrailingSlashExcludeMatchesOnlyDirectories(t *testing.T) {
+	j := Job{Exclude: []string{"cache/", "**/tmp/"}}
+	if j.Excluded("cache", false) {
+		t.Fatal("trailing-slash exclude matched regular file cache")
+	}
+	if !j.Excluded("cache", true) {
+		t.Fatal("trailing-slash exclude did not match directory cache")
+	}
+	if !j.Excluded("cache/file.txt", false) {
+		t.Fatal("trailing-slash exclude did not match file inside directory cache")
+	}
+	if j.Excluded("a/tmp", false) {
+		t.Fatal("trailing-slash exclude matched nested regular file a/tmp")
+	}
+	if !j.Excluded("a/tmp", true) || !j.Excluded("a/tmp/x.bin", false) {
+		t.Fatal("trailing-slash exclude did not match nested tmp directory or its child")
+	}
+}
+
 func TestParseDurationWithDays(t *testing.T) {
 	for input, want := range map[string]time.Duration{
 		"0s":    0,

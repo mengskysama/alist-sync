@@ -31,7 +31,7 @@ func (p *runProgress) startCopy() {
 	p.logLocked("file_started")
 }
 
-func (p *runProgress) recordMkdir(rel string, err error) {
+func (p *runProgress) recordMkdir(ctx context.Context, rel string, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -39,7 +39,9 @@ func (p *runProgress) recordMkdir(rel string, err error) {
 		if p.firstErr == nil {
 			p.firstErr = err
 		}
-		p.run.Stats.Failed++
+		if ctx.Err() == nil && !alist.IsUnauthorized(err) {
+			p.run.Stats.Failed++
+		}
 		slog.Error("mkdir failed", "job", p.jobID, "path", rel, "error", err)
 	} else {
 		p.run.Stats.MkdirSucceeded++
@@ -75,7 +77,7 @@ func (p *runProgress) recordCopy(ctx context.Context, rel string, err error) {
 	p.logLocked("file_finished")
 }
 
-func (p *runProgress) recordDelete(rel string, deleted, conflict bool, err error) {
+func (p *runProgress) recordDelete(ctx context.Context, rel string, deleted, conflict bool, err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -87,7 +89,9 @@ func (p *runProgress) recordDelete(rel string, deleted, conflict bool, err error
 		if p.firstErr == nil {
 			p.firstErr = err
 		}
-		p.run.Stats.Failed++
+		if ctx.Err() == nil && !alist.IsUnauthorized(err) {
+			p.run.Stats.Failed++
+		}
 		slog.Error("delete failed", "job", p.jobID, "path", rel, "error", err)
 	case deleted:
 		p.run.Stats.Deleted++

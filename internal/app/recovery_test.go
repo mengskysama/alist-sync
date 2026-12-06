@@ -213,6 +213,25 @@ func TestUnauthorizedCopyStopsQueuedOperations(t *testing.T) {
 	}
 }
 
+func TestUnauthorizedMkdirDoesNotIncrementFailed(t *testing.T) {
+	f, cfg, s := setup(t)
+	f.add("/src/empty1", true, 0)
+	f.add("/src/empty2", true, 0)
+	var calls atomic.Int32
+	useFixtureHandler(t, cfg, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/fs/mkdir" {
+			calls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"code": 401, "message": "token expired"})
+			return
+		}
+		f.handle(w, r)
+	})
+	r, err := runFixture(t, cfg, s, false)
+	if !alist.IsUnauthorized(err) || r.Stats.Failed != 0 || calls.Load() != 1 {
+		t.Fatalf("unauthorized mkdir counted as failure or continued: %+v, %v, calls=%d", r.Stats, err, calls.Load())
+	}
+}
+
 func TestDisableOnlyWritesWhenStateChanges(t *testing.T) {
 	_, cfg, s := setup(t)
 	j := &cfg.Jobs[0]

@@ -42,7 +42,7 @@ func (e *Executor) Run(ctx context.Context, j config.Job, js model.JobState, inv
 		if alist.IsUnauthorized(err) {
 			cancel(err)
 		}
-		progress.recordMkdir(rel, err)
+		progress.recordMkdir(ctx, rel, err)
 	}
 	if err := context.Cause(ctx); err != nil {
 		return err
@@ -82,7 +82,7 @@ func (e *Executor) runFileOps(ctx context.Context, cancel context.CancelCauseFun
 					if alist.IsUnauthorized(err) {
 						cancel(err)
 					}
-					progress.recordDelete(work.deleteOp.Rel, deleted, conflict, err)
+					progress.recordDelete(ctx, work.deleteOp.Rel, deleted, conflict, err)
 				}
 			}
 		})
@@ -101,9 +101,11 @@ func (e *Executor) runFileOps(ctx context.Context, cancel context.CancelCauseFun
 			break
 		}
 	}
-	for i := range p.Deletes {
-		if !enqueue(fileWork{deleteOp: &p.Deletes[i]}) {
-			break
+	if ctx.Err() == nil {
+		for i := range p.Deletes {
+			if !enqueue(fileWork{deleteOp: &p.Deletes[i]}) {
+				break
+			}
 		}
 	}
 

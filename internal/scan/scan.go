@@ -48,7 +48,7 @@ func Source(ctx context.Context, c *alist.Client, j config.Job, js *model.JobSta
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		excluded := j.Excluded(rel)
+		excluded := j.Excluded(rel, o.IsDir)
 		item := model.ScanEntry{Rel: rel, Object: o, Selected: rel != "" && !excluded && j.Selected(rel)}
 		if excluded {
 			r.Stats.Excluded++

@@ -24,10 +24,19 @@ type Client struct {
 
 func New(cfg config.Alist) *Client {
 	cfg.URL = config.NormalizeURL(cfg.URL)
+	var transport http.RoundTripper
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		idle := max(4, cfg.Concurrency*2)
+		cloned.MaxIdleConnsPerHost = idle
+		cloned.MaxIdleConns = max(cloned.MaxIdleConns, idle)
+		transport = cloned
+	}
 	return &Client{
 		cfg: cfg,
 		http: &http.Client{
-			Timeout: cfg.RequestTimeout.Value(),
+			Timeout:   cfg.RequestTimeout.Value(),
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

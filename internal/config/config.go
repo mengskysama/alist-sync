@@ -157,10 +157,10 @@ func Glob(pattern, rel string) bool {
 	}
 	return match(0, 0)
 }
-func (j Job) Excluded(rel string) bool {
-	for p := rel; p != "." && p != ""; p = path.Dir(p) {
+func (j Job) Excluded(rel string, isDir bool) bool {
+	for p, dir := rel, isDir; p != "." && p != ""; p, dir = path.Dir(p), true {
 		for _, g := range j.Exclude {
-			if Glob(g, p) || Glob(g, p+"/") {
+			if Glob(g, p) || (dir && Glob(g, p+"/")) {
 				return true
 			}
 		}
@@ -168,7 +168,7 @@ func (j Job) Excluded(rel string) bool {
 	return false
 }
 func (j Job) Selected(rel string) bool {
-	if j.Excluded(rel) {
+	if j.Excluded(rel, false) {
 		return false
 	}
 	if len(j.Include) == 0 {

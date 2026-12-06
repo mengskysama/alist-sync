@@ -409,3 +409,14 @@ func TestListRejectsCorruptedPagination(t *testing.T) {
 		})
 	}
 }
+
+func TestClientTransportIdlePoolScalesWithConcurrency(t *testing.T) {
+	c := New(config.Alist{URL: "http://127.0.0.1:5244", Concurrency: 5})
+	tr, ok := c.http.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("expected *http.Transport, got %T", c.http.Transport)
+	}
+	if tr.MaxIdleConnsPerHost != 10 {
+		t.Fatalf("MaxIdleConnsPerHost=%d, want 10", tr.MaxIdleConnsPerHost)
+	}
+}

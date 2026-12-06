@@ -85,7 +85,10 @@ func scheduleWith(
 			if r != nil && report != nil {
 				report(r)
 			}
-			if err != nil && ctx.Err() == nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
 				slog.Error("scheduled run failed", "job", j.ID, "error", err)
 			}
 			jobs[i].next = jobs[i].cron.Next(now())
