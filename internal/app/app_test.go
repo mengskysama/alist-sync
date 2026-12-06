@@ -671,6 +671,20 @@ func TestTypeConflictAndTargetSizeMismatch(t *testing.T) {
 		}
 	})
 
+	t.Run("fatal execution error takes precedence over conflict AttentionError", func(t *testing.T) {
+		f, cfg, s := setup(t)
+		f.add("/src/conflict.jpg", false, 123)
+		f.add("/dst/conflict.jpg", true, 0)
+		f.add("/src/fail.jpg", false, 456)
+		f.failCopy = true
+
+		r, err := runFixture(t, cfg, s, false)
+		var attention *model.AttentionError
+		if err == nil || errors.As(err, &attention) || r.Stats.Conflicts != 1 || r.Stats.Failed != 1 {
+			t.Fatalf("expected non-attention error when execution also failed: %+v, %v", r.Stats, err)
+		}
+	})
+
 	t.Run("directory at destination blocks deletion with conflict", func(t *testing.T) {
 		f, cfg, s := setup(t)
 		f.add("/src/a.jpg", false, 123)

@@ -82,17 +82,15 @@ func (p *runProgress) recordDelete(rel string, deleted, conflict bool, err error
 	switch {
 	case conflict:
 		p.run.Stats.Conflicts++
+		slog.Warn("conflict", "job", p.jobID, "path", rel, "reason", err)
 	case err != nil:
-		p.run.Stats.Failed++
-	case deleted:
-		p.run.Stats.Deleted++
-	}
-	if err != nil {
 		if p.firstErr == nil {
 			p.firstErr = err
 		}
+		p.run.Stats.Failed++
 		slog.Error("delete failed", "job", p.jobID, "path", rel, "error", err)
-	} else if deleted {
+	case deleted:
+		p.run.Stats.Deleted++
 		slog.Info("delete finished", "job", p.jobID, "path", rel, "deleted", p.run.Stats.Deleted)
 	}
 	if saveErr := p.store.SaveRun(*p.run); saveErr != nil && p.firstErr == nil {

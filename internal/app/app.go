@@ -109,10 +109,7 @@ func run(ctx context.Context, cfg *config.Config, j config.Job, c *alist.Client,
 	executor := execute.Executor{Client: c, Store: s}
 	err = executor.Run(ctx, j, *js, inv, p, r)
 	if err == nil && r.Stats.Conflicts > 0 {
-		err = fmt.Errorf("run has %d conflicts", r.Stats.Conflicts)
-	}
-	if r.Stats.Conflicts > 0 && err != nil {
-		err = &model.AttentionError{Err: err}
+		err = &model.AttentionError{Err: fmt.Errorf("run has %d conflicts", r.Stats.Conflicts)}
 	}
 	if err == nil {
 		r.State = model.RunFinished
